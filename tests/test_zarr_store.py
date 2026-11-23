@@ -350,6 +350,43 @@ def test_verify(tmp_path, written):
     assert "removed 1 .partial file(s)" in verify(path, clean=True)[-1] and not list(path.rglob("*.partial"))
 
 
+def test_viewer(monkeypatch, written):
+    """`store view`'s app lists the domain and its variables and plots maps, lines and log scales without error; a
+    manual range is kept when stepping to another sim."""
+    pytest.importorskip("streamlit", reason="streamlit is not installed (`viewer` extra)")
+    from streamlit.testing.v1 import AppTest
+
+    from wrf_massive.store.zarr_store import viewer
+
+    monkeypatch.setattr(sys, "argv", [viewer.__file__, str(written.store.abs_path)])
+    at = AppTest.from_file(viewer.__file__, default_timeout=60).run()
+    assert at.sidebar.selectbox[0].options == ["d"] and "cn2" in at.sidebar.selectbox[1].options
+
+    def run(widget):
+        widget.run()
+        assert not at.exception and not at.error, (at.exception, at.error)
+
+    slider = lambda: at.sidebar.slider(key="keep.lim.cn2.log.slider")  # noqa: E731
+    run(at.sidebar.selectbox[1].set_value("cn2"))  # map at a level
+    run(at.sidebar.checkbox(key="log.color").check())
+    run(at.sidebar.toggle(key="manual.color").set_value(True))  # slider over the data range, in log10
+    chosen = (slider().min + 0.25 * (slider().max - slider().min), slider().max)
+    run(slider().set_range(*chosen))
+    assert slider().value == chosen
+    run(at.sidebar.select_slider(key="sel.sim").set_value(1))  # 2nd sim: the chosen range is kept
+    assert slider().value == chosen
+    for step in [
+        lambda: at.sidebar.selectbox(key="xaxis.cn2").set_value("(values)"),  # profile
+        lambda: at.sidebar.selectbox(key="yaxis.cn2").set_value("bottom_top"),
+        lambda: at.sidebar.checkbox(key="log.x").check(),
+        lambda: at.sidebar.toggle(key="manual.y").set_value(True),  # range of a dim
+        lambda: at.sidebar.selectbox(key="xaxis.cn2").set_value("sim"),  # sim x level
+        lambda: at.sidebar.selectbox(key="xaxis.cn2").set_value("lead_time"),  # time-height
+        lambda: at.sidebar.selectbox[1].set_value("HGT"),  # static
+    ]:
+        run(step())
+
+
 # --- Config and CLI ------------------------------------------------------------------------------------------------
 
 

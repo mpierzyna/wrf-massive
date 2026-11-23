@@ -38,6 +38,8 @@ postproc = ["wrf-python"]
 # Zarr store of post-processed output (wrf_massive.store.zarr_store); zarr pinned to the version whose partial-shard
 # writes and atomic local writes were checked (see store/DESIGN.md)
 store = ["zarr>=3.4.2", "healpy>=1.18"]
+# `store view`: web viewer of a zarr store
+viewer = ["wrf_massive[store]", "streamlit>=1.50"]
 
 [project.scripts]
 wrf-massive = "wrf_massive.cli:main"

@@ -12,11 +12,13 @@ from __future__ import annotations
 
 import datetime
 import hashlib
+import importlib.util
 import logging
 import os
 import pathlib
 import random
 import subprocess
+import sys
 from typing import List, Tuple
 
 import click
@@ -567,6 +569,22 @@ def store_pull(src, dst, domains, variables, sims, rclone_config, transfers, dry
         raise click.ClickException(str(e)) from e
     for line in report:
         click.echo(line)
+
+
+@store_group.command("view")
+@click.argument("path", type=click.Path(exists=True, file_okay=False))
+@click.option("--port", type=int, default=8501, show_default=True, help="Port of the web server.")
+def store_view(path, port):
+    """Browse a store or a copy (PATH) in the browser: domains, variables, maps and lines with adjustable limits,
+    colormap and log scales. Needs the `viewer` extra; works without a workspace. Remotely, forward the port
+    (`ssh -L 8501:localhost:8501 host`).
+    """
+    if importlib.util.find_spec("streamlit") is None:
+        raise click.ClickException("`store view` needs the `viewer` extra (streamlit).")
+    app = importlib.util.find_spec("wrf_massive.store.zarr_store.viewer").origin  # without importing it
+    # A long-running server: replace this process (no subprocess whose output had to be relayed)
+    args = [sys.executable, "-m", "streamlit", "run", app, "--server.port", str(port), "--server.headless", "true"]
+    os.execv(sys.executable, [*args, "--", str(_abspath(path))])
 
 
 @main.group()

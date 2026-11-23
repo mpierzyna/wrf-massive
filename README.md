@@ -63,7 +63,7 @@ uv add "wrf-massive[postproc] @ git+https://github.com/mpierzyna/wrf-massive@v2.
 ```
 
 Writing post-processed output into a zarr store (`ZarrStore`, see below) needs the `store` extra as well:
-`wrf-massive[postproc,store]`.
+`wrf-massive[postproc,store]`. The `viewer` extra adds `wrf-massive store view`, a web viewer of a store.
 
 Prefix the commands below with `uv run`, or activate the environment with `source .venv/bin/activate`.
 
@@ -152,6 +152,7 @@ git clone https://github.com/mpierzyna/wrf-massive && cd wrf-massive
 uv sync                   # install the package and its development dependencies
 uv sync --extra postproc  # ... including wrf-python for the postprocessing stages (needs a Fortran compiler)
 uv sync --extra postproc --extra store  # ... and zarr/healpy for the zarr store
+uv sync --extra postproc --extra viewer  # ... and streamlit for `store view` (includes `store`)
 uv run pytest             # run the tests (postprocessing/store tests are skipped without wrf-python/zarr)
 ```
 

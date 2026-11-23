@@ -289,7 +289,14 @@ postproc).
    scalar `time` of old single-frame files). `NetCDFStore.root` maps to `<root>/<sim name>/<work dir>`.
    `zarr_store/read.py` (`open_domain` sorted by `sim_begin`, restricted to the manifest of a copy; `hp_index`,
    `select_cells`), `verify.py` (`store verify`), `pull.py` (`store pull`: two rclone passes with filter files, then
-   re-consolidates the copy and merges `.wrf-massive-pull.json`). `run_cmd_logged(capture_stdout=True)` returns stdout.
+   re-consolidates the copy and merges `.wrf-massive-pull.json`). `viewer.py` (`store view`, `viewer` extra = `store` +
+   streamlit) is a streamlit script; the CLI `os.execv`s `python -m streamlit run <viewer.py> -- PATH` (a long-running
+   server, so not `run_cmd_logged`) and finds the file with `find_spec` without importing it (streamlit decorators
+   outside a script run warn). Axes are two dims (pcolormesh) or a dim and `(values)` (line); a manual range is a
+   range slider computed from the current data only when toggled on; its value is kept in `keep.<key>` in session
+   state (slider bounds grow to include it, so it survives other frames and widget resets) and dropped when toggled
+   off; `_read` caches slices with `st.cache_data`. `test_viewer` drives it
+   with `streamlit.testing.v1.AppTest`. `run_cmd_logged(capture_stdout=True)` returns stdout.
    `tests/test_zarr_store.py` shares one written store (module fixture `written`: 2 sims, serial + parallel, lossy
    encodings, netCDF reference in an old-workspace layout) for writing, ingest, pull, verify and CLI tests; tests
    that change a store use their own or a copy. Open stores in tests with `open_domain(..., chunks=None)` (dask

@@ -84,6 +84,7 @@ wrf-massive store verify --path /project/otprof.zarr    # any store or copy, no 
 wrf-massive store verify --path otprof.zarr --clean     # also remove leftovers of killed writes (nothing writing!)
 wrf-massive store pull hpc:/project/otprof.zarr ~/data/otprof.zarr \
     --domain alps --vars cn2,z,HGT --sims 'sim_2017-*'   # partial copy with rclone (--rclone-config, --dry-run)
+wrf-massive store view ~/data/otprof.zarr                # web viewer (`viewer` extra), see below
 ```
 
 ## Reading
@@ -111,3 +112,16 @@ reading as NaN.
 
 Scripts that run a stage with `run_parallel=True` need an `if __name__ == "__main__":` guard: workers are started
 with `spawn` and import the main module again (the `wrf-massive` CLI and notebooks need nothing).
+
+## Viewer
+
+`wrf-massive store view PATH` (needs the `viewer` extra) serves a small web app at http://localhost:8501 (`--port`)
+to look at a store or a copy: pick a domain and a variable, then what goes on the x and y axis. Two dims (e.g. `x`
+and `y`, or `lead_time` and `bottom_top`) give a colored map, a dim and `(values)` a line (e.g. `(values)` over
+`bottom_top` for a profile). The remaining dims are fixed with sliders; frames that were not written are marked and
+read as NaN. Sims are a dim like any other, sorted by begin: a slider by name, or an axis by index (e.g. `sim` against
+`lead_time` to compare sims at the same lead time); valid times differ between sims, so sims are not joined into one
+time axis. Axis and color ranges are automatic unless "set range" is on: then a slider spans the range of the
+current data (in log10 with log10 scaling) and the chosen range is kept while stepping through frames or sims. Log10
+scaling of x, y and color and the colormap are set in the sidebar too. On a cluster, forward the port:
+`ssh -L 8501:localhost:8501 host`, then open the URL locally.
