@@ -9,6 +9,7 @@ from __future__ import annotations
 import fnmatch
 import json
 import pathlib
+import sys
 import tempfile
 import warnings
 
@@ -129,15 +130,18 @@ def _filter_file(rules: list[str]) -> pathlib.Path:
     return pathlib.Path(f.name)
 
 
-def _rclone(rclone: list[str], args: list[str], rules: list[str]) -> str:
+def _rclone(rclone: list[str], args: list[str], rules: list[str], capture: bool = True) -> str | None:
+    """Run rclone with the filter `rules`; with `capture`, return its stdout, else pass it through to the terminal."""
     f = _filter_file(rules)
     try:
         return run_cmd_logged(
-            [*rclone, *args, "--filter-from", str(f)], logger, msg=f"running rclone {args[0]}", capture_stdout=True
+            [*rclone, *args, "--filter-from", str(f)], logger, msg=f"running rclone {args[0]}", capture_stdout=capture
         )
     finally:
         f.unlink()
 
 
 def _copy(rclone: list[str], src: str, dst: pathlib.Path, rules: list[str], transfers: int) -> None:
-    _rclone(rclone, ["copy", src, str(dst), "--transfers", str(transfers)], rules)
+    """rclone copy; shows rclone's live progress (written to stdout) in a terminal, not in batch logs."""
+    progress = ["--progress"] if sys.stdout.isatty() else []
+    _rclone(rclone, ["copy", src, str(dst), "--transfers", str(transfers), *progress], rules, capture=False)
