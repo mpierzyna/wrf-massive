@@ -42,13 +42,16 @@ cn2 = Cn2PostProcStage(
 ```
 
 ```bash
-wrf-massive store init-domain --stage cn2 sim_*   # once, before post-processing: lays out the domain and sims
-wrf-massive submit --stages cn2 sim_*             # post-process into the store
+wrf-massive store init-domain --stage cn2 sim_2017-01-05   # once per domain: layout from this sim's output
+wrf-massive store alloc-sims --stage cn2 sim_*             # the sims to write (only their config is needed)
+wrf-massive submit --stages cn2 sim_*                      # post-process into the store
 ```
 
-`init-domain` writes metadata only and takes the layout from one processed frame of the first sim with output, so at
-least one sim must have run WRF. Run it again to append new sims; from another workspace, it adds that domain to the
-same store. Before writing, each job checks that its sim is initialized and its files fit the store.
+`init-domain` takes the layout (variables, grid, static fields, output interval) from one processed frame of the given
+sim, so that sim must have run WRF; from another workspace, it adds that domain to the same store. `alloc-sims` needs
+only the sims' configuration, so all sims can be allocated right after `init-domain`, also those still waiting for
+WRF. Run it again for new sims. Both write metadata only. Before writing, each job checks that its sim is allocated
+and its files fit the store; output on another grid (or with another `crop`) is refused before it is written.
 
 ## Ingesting existing netCDF output
 
@@ -60,7 +63,7 @@ from wrf_massive.store.netcdf import NetCDFStore
 
 ingest = IngestStage(
     work_dir="5_ingest",  # holds only a lock
-    src=NetCDFStore(file_suffix="cn2"),  # the netCDF files to read; root="/old/workspace" for another workspace's sims
+    src=NetCDFStore(file_suffix="cn2"),  # the netCDF files to read (sims_root="/old/ws": another workspace's sims)
     src_dir="4_postproc",  # work dir of the stage that wrote them
     crop=5,  # as PostProcStage.crop, for output that was written uncropped
     store=ZarrStore(path="/project/otprof.zarr", domain="nl", static_vars=["HGT", "LANDMASK"]),
@@ -70,16 +73,18 @@ ingest = IngestStage(
 ```
 
 ```bash
-wrf-massive store init-domain --stage ingest sim_*   # layout from the first netCDF file
+wrf-massive store init-domain --stage ingest sim_1   # layout from the sim's first netCDF file
+wrf-massive store alloc-sims --stage ingest sim_*
 wrf-massive submit --stages ingest sim_*             # or `run` locally
 ```
 
 ## CLI
 
 ```bash
-wrf-massive store init-domain --stage cn2 sim_*         # create store/domain, append sims (metadata only)
-wrf-massive --debug store init-domain --stage cn2 sim_* # dry run: only report what would be done
-wrf-massive store verify --stage cn2                    # per domain: sims, frames written, size
+wrf-massive store init-domain --stage cn2 sim_1        # create store/domain from one sim's output (metadata only)
+wrf-massive store alloc-sims --stage cn2 sim_*          # append sims to the domain (metadata only)
+wrf-massive --debug store alloc-sims --stage cn2 sim_*  # dry run (also init-domain): only report what would be done
+wrf-massive store verify -s cn2                         # per domain: sims, frames written, size (-s = --stage)
 wrf-massive store verify --path /project/otprof.zarr    # any store or copy, no workspace needed
 wrf-massive store verify --path otprof.zarr --clean     # also remove leftovers of killed writes (nothing writing!)
 wrf-massive store pull hpc:/project/otprof.zarr ~/data/otprof.zarr \
@@ -97,13 +102,13 @@ ds = open_domain("/project/otprof.zarr", "alps")  # lazy xarray dataset, sims so
 print(ds["sim_name"].values, ds["lead_time"].values)
 
 frame = ds.isel(sim=0, lead_time=12)  # one sim, 12 h after the end of the spin-up
-assert frame["written"]               # only written frames hold data (the others read as NaN)
-log_cn2 = np.log10(frame["cn2"])      # (bottom_top, y, x); the store holds physical values
-hagl = frame["z"] - ds["HGT"]         # height above ground of every model level
+assert frame["written"]  # only written frames hold data (the others read as NaN)
+log_cn2 = np.log10(frame["cn2"])  # (bottom_top, y, x); the store holds physical values
+hagl = frame["z"] - ds["HGT"]  # height above ground of every model level
 
-cells = hp_index(ds, 8)                                   # ERA5-sized HEALPix cell (order 8) of every grid point
+cells = hp_index(ds, 8)  # ERA5-sized HEALPix cell (order 8) of every grid point
 in_cell = select_cells(ds, [cells.values[100, 200]], 8)  # (y, x) mask: the grid points inside that cell
-columns = frame["cn2"].where(in_cell, drop=True)          # their Cn² columns
+columns = frame["cn2"].where(in_cell, drop=True)  # their Cn² columns
 ```
 
 `open_domain(..., chunks=None)` reads without dask (each access goes straight to zarr). On a copy made by

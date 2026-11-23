@@ -23,7 +23,7 @@ from wrf_massive.stages.parallel import FileParallelStage
 from wrf_massive.stages.postproc.iofields import parse_myoutfields
 from wrf_massive.stages.postproc.variables import REQUIRED_WRF_FIELDS, TVarList, var_name, wrf_fields_of
 from wrf_massive.stages.postproc.wrfout import load_wrfout, n_frames
-from wrf_massive.store.frames import FrameTemplate, crop_xy, read_static
+from wrf_massive.store.frames import crop_xy
 from wrf_massive.store.netcdf import NetCDFStore
 from wrf_massive.store.zarr_store.store import ZarrStore
 
@@ -216,7 +216,8 @@ class PostProcStage(FileParallelStage):
     def run(self, s: Simulation):
         # Deduplicate defensively: two workers writing the same output file corrupt it / fail on file locking
         inputs = list(dict.fromkeys(self.get_inputs(s)))
-        with self.store.session(self, s, inputs):  # checks (fail before any processing) and locks
+        # Checks (fail before any processing) and locks
+        with self.store.session(s, self.work_dir, inputs, self.stored_vars(s)):
             self.process_files(s, inputs)
 
     def run_single(self, s: Simulation, f: int | pathlib.Path):
@@ -227,18 +228,18 @@ class PostProcStage(FileParallelStage):
         # Process one frame at a time, so memory is bounded by the size of a single frame, not by the number of
         # frames per file. The store's writer decides which frames are still missing.
         n = n_frames(f)
-        with self.store.writer(self, s, f) as w:
+        with self.store.writer(s, self.work_dir, f) as w:
             pending = w.pending_frames(n)
             if not pending:
                 return
             logger.info(f"Post-processing {f.name} ({len(pending)} of {n} frame(s))...")
             for i in pending:
-                w.write(self._process_frame(f, i), i)
+                w.write(self.output_frame(f, i), i)
 
-    def _process_frame(self, f: pathlib.Path, timeidx: int | None) -> xr.Dataset:
-        """Read frame `timeidx` (None: all frames at once) of wrfout file `f`, apply the postproc fns and keep only
-        the stored variables."""
-        ds = load_wrfout(f, vars_to_extract=self.vars_to_read(), timeidx=timeidx)
+    def output_frame(self, f: pathlib.Path, i: int | None) -> xr.Dataset:
+        """The output of frame `i` (None: all frames at once) of wrfout file `f`, as it is written: read the frame,
+        apply the postproc fns, keep only the stored variables, crop."""
+        ds = load_wrfout(f, vars_to_extract=self.vars_to_read(), timeidx=i)
 
         # Apply postproc functions
         for fn in self.postproc_fns:
@@ -260,24 +261,11 @@ class PostProcStage(FileParallelStage):
         return ds
 
     def stored_vars(self, s: Simulation | None = None) -> List[str]:
-        """Names of the variables in the output: requested explicitly OR returned by the stage's postproc fns (the
-        same for every sim, `s` is not needed)."""
+        """Names of the variables in the output: requested explicitly OR returned by the stage's postproc fns. The
+        same for every sim, so `s` is optional here (`output_frame` has no sim); `IngestStage` needs it."""
         keep = [var_name(v) for v in self.extract_vars]
         keep += [name for fn in self.postproc_fns for name in fn.returns]
         return list(dict.fromkeys(keep))
-
-    def input_static(self, f: pathlib.Path, names: List[str]) -> Dict[str, np.ndarray]:
-        """Static (y, x) fields of input file `f` as the stage outputs them (cropped); names not in `f` are skipped."""
-        return read_static(f, names, self.crop)
-
-    def store_template(self, s: Simulation) -> FrameTemplate | None:
-        """One processed frame of `s` and its file structure, from which a store lays out a domain (None: no input
-        files yet). Costs processing one frame."""
-        try:
-            inputs = self.get_inputs(s)
-        except FileNotFoundError:
-            return None
-        return FrameTemplate.from_inputs(inputs, lambda f: self._process_frame(f, 0))
 
     def is_done(self, s: Simulation) -> bool:
         try:
@@ -285,4 +273,4 @@ class PostProcStage(FileParallelStage):
         except FileNotFoundError:
             # No inputs found -> not done
             return False
-        return self.store.is_done(self, s, inputs)
+        return self.store.is_done(s, self.work_dir, inputs)

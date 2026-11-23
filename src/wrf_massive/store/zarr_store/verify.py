@@ -11,6 +11,7 @@ import pathlib
 import numpy as np
 
 from wrf_massive.store.zarr_store import layout as L
+from wrf_massive.store.zarr_store.layout import get_data_arrays, open_domain_group, open_root
 from wrf_massive.store.zarr_store.read import read_manifest
 
 
@@ -22,7 +23,7 @@ def verify(
     path = pathlib.Path(path).absolute()
     if not (path / "zarr.json").exists():
         raise FileNotFoundError(f"{path} is not a store.")
-    root = L.open_root(path)
+    root = open_root(path)
     report = [f"{path}  (schema {root.attrs.get('schema_version')})"]
     manifest = read_manifest(path)
 
@@ -30,19 +31,19 @@ def verify(
     for d in domains or names:
         if d not in names:
             raise KeyError(f"Domain '{d}' is not in {path}; it has {names}.")
-        group = L.open_domain(path, d)
+        group = open_domain_group(path, d)
         sim_names = np.asarray(group["sim_name"][:])
         written = group[L.WRITTEN][:]
         rows = np.arange(len(sim_names)) if sims is None else np.flatnonzero(np.isin(sim_names, sims))
         if sims is not None and len(rows) < len(set(sims)):
             missing = sorted(set(sims) - set(sim_names))
-            report.append(f"  {d}: not initialized: {', '.join(missing)}")
+            report.append(f"  {d}: not allocated: {', '.join(missing)}")
         w = written[rows]
         incomplete = [str(sim_names[i]) for i, row in zip(rows, w) if not row.all()]
         size = sum(f.stat().st_size for f in (path / d).rglob("*") if f.is_file())
         line = (
             f"  {d:10s} {len(rows):4d} sims  {int(w.sum())}/{w.size} frames written  "
-            f"{len(L.data_vars(group))} vars  {size / 1e9:.2f} GB on disk"
+            f"{len(get_data_arrays(group))} vars  {size / 1e9:.2f} GB on disk"
         )
         if incomplete:
             shown = ", ".join(incomplete[:5]) + (", ..." if len(incomplete) > 5 else "")

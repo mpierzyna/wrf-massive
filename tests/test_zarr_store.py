@@ -2,7 +2,8 @@
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-"""ZarrStore: init-domain, writing (serial, parallel, resumed, ingested), checks, encodings, reading, copies, CLI.
+"""ZarrStore: init-domain, alloc-sims, writing (serial, parallel, resumed, ingested), checks, encodings, reading,
+copies, CLI.
 
 Most tests share one written store (`written`, built once): two sims of the same wrfout fixture, one post-processed
 serially, one in parallel, with lossy encodings for some variables, plus the netCDF output of the same stage as
@@ -36,7 +37,8 @@ from wrf_massive.store.ingest import IngestStage
 from wrf_massive.store.netcdf import NetCDFStore
 from wrf_massive.store.zarr_store import BitRound, FixedScaleOffset, Lossless, ZarrStore
 from wrf_massive.store.zarr_store import layout as L
-from wrf_massive.store.zarr_store.init import init_domain
+from wrf_massive.store.zarr_store.init import alloc_sims, init_domain
+from wrf_massive.store.zarr_store.layout import exclusive_lock, open_domain_group
 from wrf_massive.store.zarr_store.pull import pull
 from wrf_massive.store.zarr_store.read import hp_index, open_domain, select_cells
 from wrf_massive.store.zarr_store.verify import verify
@@ -104,14 +106,14 @@ def written(tmp_path_factory) -> types.SimpleNamespace:
     s1, s2 = _sim(root, "sim_1"), _sim(root, "sim_2")
     store = _store(root, encoding=ENCODING)
     stage = _stage(store)
-    init_domain(stage, [s1, s2])
+    _init(stage, s1, s2)
     stage.run(s1)
     stage.model_copy(update={"run_parallel": True, "resources": RESOURCES}).run(s2)
 
     ref_root = root / "old_ws"
-    ref_stage = _stage(NetCDFStore(file_suffix="cn2", compression=False, root=ref_root), work_dir="4_postproc")
+    ref_stage = _stage(NetCDFStore(file_suffix="cn2", compression=False, sims_root=ref_root), work_dir="4_postproc")
     ref_stage.run(s1)
-    files = ref_stage.store.outputs(ref_stage, s1)
+    files = ref_stage.store.outputs(s1, ref_stage.work_dir)
     refs = [xr.open_dataset(f).load() for f in files]
     last = refs[-1].isel(time=0).assign_coords(time=np.datetime64(s1.end, "ns"))  # scalar time, as before 2.3.0
     last.encoding = {}
@@ -119,19 +121,44 @@ def written(tmp_path_factory) -> types.SimpleNamespace:
     return types.SimpleNamespace(root=root, store=store, stage=stage, s1=s1, s2=s2, refs=refs, ref_root=ref_root)
 
 
+def _init_domain(stage, s, dry_run=False) -> list[str]:
+    """`init_domain` from the output of `stage` for sim `s`, as the CLI calls it."""
+    try:
+        inputs = stage.get_inputs(s)
+    except FileNotFoundError:
+        inputs = []
+    return init_domain(stage.store, s, inputs, lambda f: stage.output_frame(f, 0), dry_run=dry_run)
+
+
+def _init(stage, *sims) -> None:
+    """Create the domain from the first sim and allocate all of them."""
+    _init_domain(stage, sims[0])
+    alloc_sims(stage.store, list(sims))
+
+
 def _copy(written, tmp_path) -> pathlib.Path:
     """A copy of the written store, for tests that change it."""
     return pathlib.Path(shutil.copytree(written.store.abs_path, tmp_path / "s.zarr"))
 
 
-# --- init-domain ---------------------------------------------------------------------------------------------------
+# --- init-domain, alloc-sims ---------------------------------------------------------------------------------------
 
 
 def test_init_domain_layout(tmp_path):
-    """Creating a domain writes only metadata and coordinates, laid out as in DESIGN.md; appending is idempotent."""
+    """Creating a domain writes only metadata and coordinates, laid out as in DESIGN.md, and no sims; allocating sims
+    needs no output and is idempotent; creating the domain again does nothing."""
     stage, s1, s2 = _stage(_store(tmp_path)), _sim(tmp_path, "sim_1"), _sim(tmp_path, "sim_2")
-    assert "creating" in init_domain(stage, [s1])[0]
-    assert init_domain(stage, [s1, s2])[-1] == "Appending 1 sim(s) (1 already present: sim_1)"
+    assert "creating" in _init_domain(stage, s1)[0]
+    assert _open(stage.store).sizes["sim"] == 0
+    assert "exists already" in _init_domain(stage, s2)[0]
+    assert alloc_sims(stage.store, [s1])[-1] == "Appending 1 sim(s) to domain 'd'"
+    without_output = Simulation(
+        sim_dir=tmp_path / "sim_2", settings=s2.settings, warmup_h=12, begin=s2.begin, end=s2.end
+    )
+    assert (
+        alloc_sims(stage.store, [s1, without_output])[-1]
+        == "Appending 1 sim(s) to domain 'd' (1 already present: sim_1)"
+    )
 
     ds = _open(stage.store)
     assert dict(ds.sizes) == {"sim": 2, "lead_time": N_LEAD, "bottom_top": 100, "y": 5, "x": 5}
@@ -145,26 +172,29 @@ def test_init_domain_layout(tmp_path):
 
 
 def test_init_domain_reports_and_errors(tmp_path):
-    """Dry run, refused layouts, encodings shared across domains (reported, warned) and sims of another length."""
+    """Dry run, refused layouts, encodings shared across domains (reported, warned), sims before their domain and
+    sims of another length."""
     stage, s = _stage(_store(tmp_path)), _sim(tmp_path, "sim_1")
-    assert any("does not exist -> creating" in line for line in init_domain(stage, [s], dry_run=True))
+    assert any("does not exist -> creating" in line for line in _init_domain(stage, s, dry_run=True))
     assert not stage.store.abs_path.exists()  # nothing written, not even the lock
+    with pytest.raises(ValueError, match="Create it first with `wrf-massive store init-domain"):
+        alloc_sims(stage.store, [s])
 
     empty = Simulation(sim_dir=tmp_path / "empty", settings={}, warmup_h=0, begin=s.begin, end=s.end)
-    with pytest.raises(ValueError, match="none of the 1 given sim"):
-        init_domain(stage, [empty])
+    with pytest.raises(ValueError, match="empty has no output"):
+        _init_domain(stage, empty)
     with pytest.raises(ValueError, match="Destagger"):  # EL_PBL read raw, on bottom_top_stag
         raw = ZarrStore(path=tmp_path / "x.zarr", domain="d", static_vars=["HGT"])
-        init_domain(_stage(raw, stage_cls=PostProcStage, extract_vars=["EL_PBL"]), [s])
+        _init_domain(_stage(raw, stage_cls=PostProcStage, extract_vars=["EL_PBL"]), s)
     with pytest.raises(ValueError, match="static_vars"):
-        init_domain(_stage(ZarrStore(path=tmp_path / "x.zarr", domain="d", static_vars=["NOPE"])), [s])
+        _init_domain(_stage(ZarrStore(path=tmp_path / "x.zarr", domain="d", static_vars=["NOPE"])), s)
     with pytest.raises(ValueError, match="encoding given for static_vars"):
-        init_domain(_stage(_store(tmp_path, encoding={"HGT": Lossless()})), [s])
+        _init_domain(_stage(_store(tmp_path, encoding={"HGT": Lossless()})), s)
 
-    init_domain(stage, [s])
+    _init_domain(stage, s)
     # A project-wide encoding: entries for absent variables are reported, differences to other domains warned about
     other = _stage(_store(tmp_path, domain="d2", encoding={"QSQ": BitRound(keepbits=10), "w": BitRound(keepbits=8)}))
-    report = init_domain(other, [s])
+    report = _init_domain(other, s)
     assert any("not in this domain's output: ['QSQ']" in line for line in report)
     assert any(line.startswith("WARNING: 'w'") and "domain 'd'" in line for line in report)
 
@@ -172,7 +202,7 @@ def test_init_domain_reports_and_errors(tmp_path):
         sim_dir=tmp_path / "long", settings={}, warmup_h=12, begin=s.begin, end=s.end + (s.end - s.begin)
     )
     with pytest.raises(ValueError, match="lead times"):
-        init_domain(stage, [longer])
+        alloc_sims(stage.store, [longer])
 
 
 # --- Writing -------------------------------------------------------------------------------------------------------
@@ -198,8 +228,8 @@ def test_postproc_into_store(written):
 def test_resume_per_frame(tmp_path, monkeypatch, written):
     """A crash leaves the frames written so far committed; a re-run processes only the missing frames."""
     stage, s = _stage(_store(tmp_path, encoding=ENCODING)), _sim(tmp_path, "sim_1")
-    init_domain(stage, [s])
-    calls, original = [], PostProcStage._process_frame
+    _init(stage, s)
+    calls, original = [], PostProcStage.output_frame
 
     def process(self, f, i, crash_at=None):
         calls.append((f.name, i))
@@ -207,13 +237,13 @@ def test_resume_per_frame(tmp_path, monkeypatch, written):
             raise RuntimeError("killed")
         return original(self, f, i)
 
-    monkeypatch.setattr(PostProcStage, "_process_frame", lambda self, f, i: process(self, f, i, crash_at=3))
+    monkeypatch.setattr(PostProcStage, "output_frame", lambda self, f, i: process(self, f, i, crash_at=3))
     with pytest.raises(RuntimeError, match="killed"):
         stage.run(s)
     assert _open(stage.store)["written"].values.sum() == 2 and not stage.is_done(s)
 
     calls.clear()
-    monkeypatch.setattr(PostProcStage, "_process_frame", process)
+    monkeypatch.setattr(PostProcStage, "output_frame", process)
     stage.run(s)
     assert len(calls) == 2 and stage.is_done(s)  # only the second file's two frames
     _assert_matches(stage.store, 0, s, written.refs)
@@ -227,8 +257,9 @@ def test_ingest(tmp_path, written):
     also for an old single-frame file with a scalar `time`; a re-run writes nothing."""
     s = written.s1
     store = written.store.model_copy(update={"path": tmp_path / "ingested.zarr"})
-    ingest = IngestStage(work_dir="ingest", src=NetCDFStore(file_suffix="cn2", root=written.ref_root), store=store)
-    assert any("creating from template" in line and "4_postproc" in line for line in init_domain(ingest, [s]))
+    ingest = IngestStage(work_dir="ingest", src=NetCDFStore(file_suffix="cn2", sims_root=written.ref_root), store=store)
+    assert any("creating from template" in line and "4_postproc" in line for line in _init_domain(ingest, s))
+    alloc_sims(ingest.store, [s])
     assert not ingest.is_done(s)
     ingest.run(s)
     assert ingest.is_done(s)
@@ -248,13 +279,14 @@ def test_ingest(tmp_path, written):
 
 
 def test_session_checks(tmp_path):
-    """Nothing is processed unless the store, the sim and the inputs fit, and no other job writes the sim."""
+    """Nothing is processed unless the store, the sim and the inputs fit, and no other job writes the sim; output on
+    another grid is refused by the writer before any of it is written."""
     stage, s = _stage(_store(tmp_path)), _sim(tmp_path, "sim_1")
     with pytest.raises(RuntimeError, match="init-domain"):
         stage.run(s)  # no domain yet
-    init_domain(stage, [s])
+    _init(stage, s)
 
-    with pytest.raises(RuntimeError, match="not initialized"):
+    with pytest.raises(RuntimeError, match="not allocated.*alloc-sims"):
         stage.run(_sim(tmp_path, "sim_2"))
     with pytest.raises(RuntimeError, match=r"only in the stage \['rh'\]"):
         _stage(stage.store, extract_vars=[*VARS, "rh"]).run(s)
@@ -262,17 +294,17 @@ def test_session_checks(tmp_path):
         _stage(stage.store.model_copy(update={"encoding": {"cn2": BitRound(keepbits=8)}})).run(s)
 
     other = _sim(tmp_path, "sim_other", WRFOUT_EXTENDED_DIR)  # another grid, appended to this domain
-    init_domain(stage, [other])
+    alloc_sims(stage.store, [other])
     with pytest.raises(RuntimeError, match="differs from the store's"):
-        stage.run(other)
+        stage.run(other)  # by the writer, after processing the first frame
 
     late = _sim(tmp_path, "sim_late", shift_h=1)  # its first file then has a frame before begin (spin-up)
-    init_domain(stage, [late])
+    alloc_sims(stage.store, [late])
     with pytest.raises(RuntimeError, match="before Simulation.begin"):
         stage.model_copy(update={"discard_warmup": False}).run(late)
 
     # One job per sim: the lock is per process, so take it from another process, as a second job would
-    with L.exclusive_lock(stage.get_work_dir(s) / ".zarr_store.lock", "test"):
+    with exclusive_lock(stage.get_work_dir(s) / L.SIM_LOCK, "test"):
         with pytest.raises(RuntimeError, match="locked"), multiprocessing.get_context("spawn").Pool(1) as pool:
             pool.apply(_run_stage, (stage, s))
     assert not _open(stage.store)["written"].values.any()  # none of the failed runs wrote anything
@@ -290,8 +322,8 @@ def test_open_domain_sorting_and_healpix(tmp_path):
     """Sims are sorted by begin, whatever their append order; HEALPix cells at any order from `hp_ipix`."""
     stage, late, early = _stage(_store(tmp_path)), _sim(tmp_path, "sim_late"), _sim(tmp_path, "sim_early")
     shift = datetime.timedelta(days=3)
-    init_domain(stage, [late])
-    init_domain(stage, [early.model_copy(update={"begin": early.begin - shift, "end": early.end - shift})])
+    _init(stage, late)
+    alloc_sims(stage.store, [early.model_copy(update={"begin": early.begin - shift, "end": early.end - shift})])
 
     path = stage.store.abs_path
     assert list(open_domain(path, "d")["sim_name"].values) == ["sim_early", "sim_late"]
@@ -339,7 +371,7 @@ def test_pull_partial_copy(tmp_path, written):
 
 def test_verify(tmp_path, written):
     path = _copy(written, tmp_path)
-    L.open_domain(path, "d", mode="r+")[L.WRITTEN][1, 0] = False
+    open_domain_group(path, "d", mode="r+")[L.WRITTEN][1, 0] = False
     (path / "d" / "w" / "c.1.0.0.0.0.abc.partial").write_bytes(b"x")
 
     report = verify(path)
@@ -437,9 +469,10 @@ p = Pipeline(
 
 
 def test_cli(tmp_path, monkeypatch, written):
-    """`store init-domain` adds the domain of a workspace stage (relative store path: to the workspace root), with
-    --debug only reporting; `run` fills it with spawned workers, which import the workspace's pipeline.py
-    themselves; `store verify --path` works without a workspace."""
+    """`store init-domain` adds the domain of a workspace stage (relative store path: to the workspace root) and
+    `store alloc-sims` its sims, with --debug only reporting; `run` refuses a sim not allocated and fills an
+    allocated one with spawned workers, which import the workspace's pipeline.py themselves; `store verify --path`
+    works without a workspace."""
     monkeypatch.setattr(sys, "path", list(sys.path))
     cwd = os.getcwd()
     try:
@@ -455,6 +488,11 @@ def test_cli(tmp_path, monkeypatch, written):
         assert not (tmp_path / "store.zarr").exists()
         # The CLI changed into the workspace root, so `.` would now be the root: give the sim dir explicitly
         assert invoke("store", "init-domain", "--stage", "cn2", s.sim_dir).exit_code == 0
+        result = invoke("--debug", "store", "alloc-sims", "--stage", "cn2", s.sim_dir)
+        assert result.exit_code == 0 and "Appending 1 sim(s)" in result.output, result.output
+        result = invoke("run", "--stages", "cn2", s.sim_dir)
+        assert result.exit_code != 0 and "alloc-sims" in str(result.exception), result.exception
+        assert invoke("store", "alloc-sims", "-s", "cn2", s.sim_dir).exit_code == 0
         assert invoke("run", "--stages", "cn2", s.sim_dir).exit_code == 0
         assert xr.open_zarr(tmp_path / "store.zarr" / "ws", consolidated=True)["written"].values.sum() == 4
         result = invoke("store", "init-domain", "--stage", "nope", s.sim_dir)
@@ -472,27 +510,31 @@ def test_cli(tmp_path, monkeypatch, written):
 
 def test_crop(tmp_path, written):
     """A cropped stage lays out and fills the store on the cropped grid; ingest crops uncropped netCDF output alike;
-    a stage with another crop is refused by the preflight check."""
+    the writer refuses output of a stage with another crop."""
     from wrf_massive.store.frames import crop_xy
 
     s = _sim(tmp_path, "sim_1")
     direct = _stage(_store(tmp_path, encoding=ENCODING), crop=1)
-    init_domain(direct, [s])
+    _init(direct, s)
     direct.run(s)
     assert dict(_open(direct.store).sizes) == {"sim": 1, "lead_time": N_LEAD, "bottom_top": 100, "y": 3, "x": 3}
     _assert_matches(direct.store, 0, s, [crop_xy(r, 1) for r in written.refs])
     assert _open(direct.store).attrs["wrf_attrs"]["crop"] == 1
 
-    src = NetCDFStore(file_suffix="cn2", root=written.ref_root)  # uncropped netCDF of the same files
+    src = NetCDFStore(file_suffix="cn2", sims_root=written.ref_root)  # uncropped netCDF of the same files
     ingest = IngestStage(
         work_dir="ingest", src=src, store=_store(tmp_path, domain="ingested", encoding=ENCODING), crop=1
     )
-    init_domain(ingest, [s])
+    _init(ingest, s)
     ingest.run(s)
     a, b = _open(direct.store), _open(ingest.store)
     for v in ("cn2", "th", "XLAT", "HGT"):
         sel = {"lead_time": slice(0, N_LEAD - 1)} if "lead_time" in a[v].dims else {}
         xr.testing.assert_equal(a[v].isel(sel), b[v].isel(sel))
 
+    # Another crop is refused before any of its frames is written (a complete sim has nothing left to write)
+    s2 = _sim(tmp_path, "sim_2")
+    alloc_sims(direct.store, [s2])
     with pytest.raises(RuntimeError, match="crop"):
-        direct.model_copy(update={"crop": 2}).run(s)
+        direct.model_copy(update={"crop": 2}).run(s2)
+    assert not _open(direct.store)["written"].values[1].any()

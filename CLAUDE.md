@@ -53,7 +53,7 @@ src/wrf_massive/        # generic, project-agnostic orchestration package
     utils.py               # render_template, run_cmd_logged, namelist template loader/getter
   store/                  # where postproc output goes (design in store/DESIGN.md): base.py (PostProcStore, Writer),
                           #   frames.py (frame times), netcdf.py (NetCDFStore), zarr_store/ (ZarrStore: encoding,
-                          #   store, layout, init = init-domain, write = session/writer/is_done)
+                          #   store, layout, init = init-domain/alloc-sims, write = session/writer/is_done)
   templates/workspace/    # files copied by `wrf-massive init` (the reference for how to build a workspace)
     env.tmpl.yaml          # -> env_local.yaml (+ symlink env.yaml): WPS/WRF paths (placeholders), pipeline, log_level
     gitignore              # -> .gitignore
@@ -242,24 +242,26 @@ postproc).
    IO/asyncio threads live in the parent once `session` ran, and forking a multi-threaded process can deadlock; so
    stages and postproc fns must be importable by module name (a workspace's `pipeline.py` is, being on `sys.path`
    after activation) and scripts running them in parallel need a `__main__` guard.
-   `crop` (≥ 0) is applied at the end of `_process_frame` by `store/frames.py::crop_xy` (`[n:-n]` on every
+   `crop` (≥ 0) is applied at the end of `output_frame` by `store/frames.py::crop_xy` (`[n:-n]` on every
    horizontal dim incl. `_stag`, coords alike, `attrs["crop"]`; raises if nothing is left), so postproc fns see the
-   full grid; `IngestStage.crop` does the same for uncropped netCDF. The zarr preflight compares static fields via
-   `stage.input_static(f, names)` (`frames.read_static`, cropped), so a changed crop is refused.
-   `process_file` works frame by frame to bound memory: `_process_frame(f, i)` reads frame `i`
+   full grid; `IngestStage.crop` does the same for uncropped netCDF. `ZarrWriter` compares the static fields of every
+   written frame with the stored ones, so a changed crop is refused before it is written.
+   `process_file` works frame by frame to bound memory: `output_frame(f, i)` reads frame `i`
    (`load_wrfout(..., timeidx=i)`; `read_var` re-adds the `Time` dim wrf-python drops for a single frame), applies the
    postproc fns (so they must be time-local), keeps the stored vars and casts float64 fn results to float32
    (`read_var` always returns float32: wrf-python's float64 is a double-precision computation artefact; there is no
-   option for float64 output). `timeidx=None` processes all frames at once;
+   option for float64 output). `i=None` processes all frames at once;
    `test_framewise_output_matches_whole_file` checks that both give identical files.
    **Writing is the job of `store`** (`wrf_massive/store/`, design in `store/DESIGN.md`): the stage only reads and
    processes. `PostProcStore` (pydantic, `extra="forbid"`, discriminated by `kind`) is configuration only, pickled
-   to the workers; `store.session(stage, s, inputs)` is a context around the pool in the parent (checks + locks),
-   `store.is_done` backs `is_done`, and `store.writer(stage, s, f)` is a context manager yielding a `Writer` per input
-   file in the worker: `pending_frames(n)` says which frames to process, `write(ds, i0)` takes one or more
-   consecutive frames (zarr commits per write, netCDF when the context is left). What a store needs from a stage is
-   the `store/base.py::StoreStage` protocol (`store`, `stored_vars(s)`, `store_template(s)`, `input_static(f, names)`,
-   `get_work_dir`).
+   to the workers; `store.session(s, work_dir, inputs, variables)` is a context around the pool in the parent
+   (checks + locks), `store.is_done(s, work_dir, inputs)` backs `is_done`, and `store.writer(s, work_dir, f)` is a
+   context manager yielding a `Writer` per input file in the worker: `pending_frames(n)` says which frames to process,
+   `write(ds, i0)` takes one or more consecutive frames (zarr commits per write, netCDF when the context is left).
+   Stores never get the stage object, only these plain values (`work_dir` as configured; `variables` =
+   `stage.stored_vars(s)`), and stages define nothing store-specific: their one output method `output_frame(f, i)` is
+   used for writing and by the CLI to lay out a zarr domain (the user wants no store logic on stages, where a
+   subclass could override it by accident).
    `NetCDFStore(compression, file_suffix)`
    (default of `PostProcStage`; `Cn2PostProcStage` defaults to `file_suffix="cn2"`) writes `<input>_<suffix>.nc`
    into the work dir: frame(s) at `i0 == 0` with `to_netcdf(unlimited_dims=["time"])` and `_encoding` (time as
@@ -267,40 +269,46 @@ postproc).
    `_append_frames` (h5netcdf `resize_dimension`), all into a hidden temp file renamed on commit; an existing
    output means the file is complete, so `pending_frames` returns `[]`. `tests/test_netcdf_store.py` covers the
    writer on synthetic frames (no wrf-python). `store` is a `TStore` (discriminated union NetCDFStore | ZarrStore).
-   **`ZarrStore`** (`store/zarr_store/`, `store` extra = zarr pinned >= 3.4.2 + healpy; zarr only imported when
-   used, so configs load without it): `init.py::init_domain(stage, sims, dry_run)` (CLI `wrf-massive store
-   init-domain --stage NAME SIM_DIRS`, global `--debug` = dry run) creates the root (`schema_version`) and the domain
-   group from `stage.store_template(s)` (`FrameTemplate`: one `_process_frame`, frames per file = shard length,
-   interval), then appends sims by resizing `sim` (metadata only) and re-consolidates the domain group (never the
-   root); per-domain `fcntl` lock next to the store. Arrays: data `(sim, lead_time[, bottom_top], y, x)` float32,
-   chunks `(1, 1[, nz], ty, tx)`, shards `(1, shard_len[, nz], ceil-to-tile y, x)`, `.` chunk-key separator, fill
-   NaN, codecs from `encoding.py` (attrs `encoding` = config, compared at preflight); static `XLAT`/`XLONG`/
-   `static_vars`/`hp_ipix` (order 23); `lead_time` (int seconds, xarray decodes timedelta), `time`, `sim_name`,
-   `sim_begin`, `sim_settings` (JSON), `written` mask chunked `(1, shard_len)`. `write.py::session` = preflight
-   (variables == `stage.stored_vars()` minus static/coords, static_vars, tile, encodings, sim initialized, input
-   files on the lead grid, after `begin`, aligned with shards, no shard twice, `XLAT`/`XLONG`/static equal to the
-   file's) + `fcntl` sim lock in the work dir; `ZarrWriter` maps frame times to lead indices, writes each variable's
-   region and sets `written` last (commit); `is_done` = all input frames written. Blosc runs single-threaded in
-   writers (set in `ZarrWriter`, not at import, so readers keep Blosc threads).
+   **`ZarrStore`** (`store/zarr_store/`, `store` extra = zarr pinned >= 3.4.2 + healpy; zarr only imported when used, so
+   configs load without it): `init.py::init_domain(store, s, inputs, read_frame, dry_run)` (CLI `wrf-massive store
+   init-domain -s NAME SIM_DIR`, one sim with output, global `--debug` = dry run; the CLI passes `stage.store`,
+   `stage.get_inputs(s)` and `stage.output_frame(f, 0)`) creates the root (`schema_version`) and the domain group with
+   an empty `sim` dim from the first frame (`_DomainSpec`; interval and frames per file = shard length from the inputs'
+   frame times); no-op if the domain exists. `init.py::alloc_sims(store, sims, dry_run)` (CLI `store alloc-sims -s NAME
+   SIM_DIRS`) appends sims by resizing `sim` (metadata only, from `simulation.yaml`, no output needed). Both
+   re-consolidate the domain group (never the root) under a per-domain `fcntl` lock next to the store; they are run by
+   hand on a login node, never from jobs (the user decided against self-registering jobs: concurrent metadata writes are
+   too unpredictable). Arrays: data `(sim, lead_time[, bottom_top], y, x)` float32, chunks `(1, 1[, nz], ty, tx)`,
+   shards `(1, shard_len[, nz], ceil-to-tile y, x)`, `.` chunk-key separator, fill NaN, codecs from `encoding.py` (attrs
+   `encoding` = config, compared at preflight); static `XLAT`/`XLONG`/`static_vars`/`hp_ipix` (order 23); `lead_time`
+   (int seconds, xarray decodes timedelta), `time`, `sim_name`, `sim_begin`, `sim_settings` (JSON), `written` mask
+   chunked `(1, shard_len)`. `layout.py` holds all names/dims/constants (incl. `SIM_LOCK`, `MANIFEST`), used as
+   `L.WRITTEN` etc. (`from ...zarr_store import layout as L`), and the zarr helpers, imported by name (`open_root`,
+   `open_domain_group`, `get_data_arrays`, `sim_index`, `check_schema`, locks); `read.py` has the xarray counterparts
+   (`open_domain`, `get_data_vars`). `write.py::session` =
+   preflight (variables == `variables` minus static/coords, static_vars, tile, encodings, sim allocated, input files on
+   the lead grid, after `begin`, aligned with shards, no shard twice) + `fcntl` sim lock in the work dir; `ZarrWriter`
+   checks each write (times, variables, dims, `XLAT`/`XLONG`/static of the frames equal to the stored ones), maps frame
+   times to lead indices, writes each variable's region and sets `written` last (commit); `is_done` = all input frames
+   written. Blosc runs single-threaded in writers (set in `ZarrWriter`, not at import, so readers keep Blosc threads).
    Readers open the domain dir as store (xarray's `group=` wants root consolidated metadata).
-   `store/ingest.py::IngestStage(src=NetCDFStore, src_dir, store=ZarrStore)` copies netCDF output into a store
-   (named `store` like `PostProcStage.store`, so init-domain/session/writer are shared; it provides `stored_vars(s)`
-   and `store_template(s)` from the files); workers write whole files via `NetCDFStore.read_frames` (lazy, expands the
-   scalar `time` of old single-frame files). `NetCDFStore.root` maps to `<root>/<sim name>/<work dir>`.
+   `store/ingest.py::IngestStage(src=NetCDFStore, src_dir, store=ZarrStore)` copies netCDF output into a store (named
+   `store` like `PostProcStage.store`, so init-domain/alloc-sims/session/writer are shared; it provides `stored_vars(s)`
+   and `output_frame(f, i)` from the files); workers write whole files via `NetCDFStore.read_frames` (lazy, expands the
+   scalar `time` of old single-frame files). `NetCDFStore.sims_root` maps to `<sims_root>/<sim name>/<work dir>`.
    `zarr_store/read.py` (`open_domain` sorted by `sim_begin`, restricted to the manifest of a copy; `hp_index`,
    `select_cells`), `verify.py` (`store verify`), `pull.py` (`store pull`: two rclone passes with filter files, then
    re-consolidates the copy and merges `.wrf-massive-pull.json`). `viewer.py` (`store view`, `viewer` extra = `store` +
    streamlit) is a streamlit script; the CLI `os.execv`s `python -m streamlit run <viewer.py> -- PATH` (a long-running
    server, so not `run_cmd_logged`) and finds the file with `find_spec` without importing it (streamlit decorators
-   outside a script run warn). Axes are two dims (pcolormesh) or a dim and `(values)` (line); a manual range is a
-   range slider computed from the current data only when toggled on; its value is kept in `keep.<key>` in session
-   state (slider bounds grow to include it, so it survives other frames and widget resets) and dropped when toggled
-   off; `_read` caches slices with `st.cache_data`. `test_viewer` drives it
-   with `streamlit.testing.v1.AppTest`. `run_cmd_logged(capture_stdout=True)` returns stdout.
-   `tests/test_zarr_store.py` shares one written store (module fixture `written`: 2 sims, serial + parallel, lossy
-   encodings, netCDF reference in an old-workspace layout) for writing, ingest, pull, verify and CLI tests; tests
-   that change a store use their own or a copy. Open stores in tests with `open_domain(..., chunks=None)` (dask
-   over the tiny test chunks is slow).
+   outside a script run warn). Axes are two dims (pcolormesh) or a dim and `(values)` (line); a manual range is a range
+   slider computed from the current data only when toggled on; its value is kept in `keep.<key>` in session state
+   (slider bounds grow to include it, so it survives other frames and widget resets) and dropped when toggled off;
+   `_read` caches slices with `st.cache_data`. `test_viewer` drives it with `streamlit.testing.v1.AppTest`.
+   `run_cmd_logged(capture_stdout=True)` returns stdout. `tests/test_zarr_store.py` shares one written store (module
+   fixture `written`: 2 sims, serial + parallel, lossy encodings, netCDF reference in an old-workspace layout) for
+   writing, ingest, pull, verify and CLI tests; tests that change a store use their own or a copy. Open stores in tests
+   with `open_domain(..., chunks=None)` (dask over the tiny test chunks is slow).
 
 `stages/misc/` has small standalone stages: `MarkDone` (writes `.done`), plus `array.py`/`gc.py` helpers.
 `StageArray` runs several substages inside one job (one SLURM allocation). It overrides `tmp_work_dir` only:

@@ -18,7 +18,8 @@ import zarr
 from wrf_massive.log import get_logger
 from wrf_massive.stages.utils import run_cmd_logged
 from wrf_massive.store.zarr_store import layout as L
-from wrf_massive.store.zarr_store.read import MANIFEST, read_manifest
+from wrf_massive.store.zarr_store.layout import get_data_arrays
+from wrf_massive.store.zarr_store.read import read_manifest
 
 logger = get_logger("store.pull")
 
@@ -60,11 +61,11 @@ def pull(
             raise KeyError(f"Domain '{d}' is not in {src}.")
         group = zarr.open_group(store=str(dst), path=d, mode="r", use_consolidated=True)
         arrays = sorted(group.array_keys())
-        data = L.data_vars(group)
+        data = get_data_arrays(group)
         if variables is not None and set(variables) - set(data):
             raise KeyError(f"'{d}' has no variable(s) {sorted(set(variables) - set(data))}; it has {data}.")
         names = list(group["sim_name"][:]) if "sim_name" in arrays else []
-        plan[d] = dict(arrays=arrays, data=data, vars=variables, sim_names=names, sims=_select_sims(d, names, sims))
+        plan[d] = dict(arrays=arrays, data=data, vars=variables, sim_names=names, rows=_select_rows(d, names, sims))
 
     # 2. Everything else of the selection
     rules = []
@@ -75,10 +76,10 @@ def pull(
                 rules.append(f"/{d}/{a}/**")  # coordinates, static fields, mask: always complete
             elif a in selected:
                 rules.append(f"/{d}/{a}/zarr.json")
-                if p["sims"] is None:
+                if p["rows"] is None:
                     rules.append(f"/{d}/{a}/c.*")
                 else:
-                    rules += [f"/{d}/{a}/c.{i}.*" for i in p["sims"]]
+                    rules += [f"/{d}/{a}/c.{i}.*" for i in p["rows"]]
     size = json.loads(_rclone(rclone, ["size", src, "--json"], rules))
     report.append(f"{'Would copy' if dry_run else 'Copying'} {size['count']} file(s), {size['bytes'] / 1e9:.2f} GB")
     if dry_run:
@@ -91,17 +92,17 @@ def pull(
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message="Consolidated metadata is currently not part")
             zarr.consolidate_metadata(store=str(dst), path=d)
-        sims_held = None if p["sims"] is None else [p["sim_names"][i] for i in p["sims"]]
+        sims_held = None if p["rows"] is None else [p["sim_names"][i] for i in p["rows"]]
         manifest[d] = _merge(manifest.get(d), {"vars": p["vars"], "sims": sims_held})
         n_sims = len(p["sim_names"]) if sims_held is None else len(sims_held)
         n_vars = len(p["data"]) if p["vars"] is None else len(p["vars"])
         report.append(f"{d}: {n_vars} of {len(p['data'])} variable(s), {n_sims} of {len(p['sim_names'])} sim(s)")
-    (dst / MANIFEST).write_text(json.dumps(manifest, indent=2, sort_keys=True))
+    (dst / L.MANIFEST).write_text(json.dumps(manifest, indent=2, sort_keys=True))
     return report
 
 
-def _select_sims(domain: str, names: list[str], patterns: list[str] | None) -> list[int] | None:
-    """Positions of the sims matching `patterns` (None: all sims)."""
+def _select_rows(domain: str, names: list[str], patterns: list[str] | None) -> list[int] | None:
+    """Rows (positions on `sim`) of the sims matching `patterns` (None: all sims)."""
     if patterns is None:
         return None
     selected = set()

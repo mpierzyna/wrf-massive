@@ -15,13 +15,11 @@ import xarray as xr
 
 from wrf_massive.store.zarr_store import layout as L
 
-MANIFEST = ".wrf-massive-pull.json"  # in the root of a copy made by `store pull`
-
 
 def read_manifest(path: pathlib.Path) -> dict | None:
     """What a partial copy holds, `{domain: {"vars": [...] | None, "sims": [...] | None}}` (None: all), or None for
     a complete store."""
-    f = pathlib.Path(path) / MANIFEST
+    f = pathlib.Path(path) / L.MANIFEST
     return json.loads(f.read_text()) if f.exists() else None
 
 
@@ -48,13 +46,13 @@ def open_domain(path: str | pathlib.Path, domain: str, sort: bool = True, **open
         if held.get("sims") is not None:
             ds = ds.isel(sim=np.flatnonzero(np.isin(ds["sim_name"].values, held["sims"])))
         if held.get("vars") is not None:
-            ds = ds.drop_vars([v for v in data_vars(ds) if v not in held["vars"]])
+            ds = ds.drop_vars([v for v in get_data_vars(ds) if v not in held["vars"]])
     if sort:
         ds = ds.isel(sim=np.argsort(ds["sim_begin"].values, kind="stable"))
     return ds
 
 
-def data_vars(ds: xr.Dataset) -> list[str]:
+def get_data_vars(ds: xr.Dataset) -> list[str]:
     """Time-dependent data variables of an opened domain."""
     return [v for v in ds.data_vars if ds[v].dims[:2] == ("sim", "lead_time") and v not in L.NON_DATA]
 

@@ -5,7 +5,8 @@
 """Writing into a domain group: preflight checks + sim lock (`session`), the frame writer and `is_done`.
 
 Workers only write chunk data, never metadata. Parallel safety rests on one writer per shard: one worker per input
-file, input files aligned with shards (checked in `session`) and one job per sim (lock in `session`).
+file, input files aligned with shards (checked in `session`) and one job per sim (lock in `session`). Nothing here
+knows the stage that produces the frames: it hands over the sim, its work dir, input files and output variables.
 """
 
 from __future__ import annotations
@@ -23,41 +24,41 @@ from wrf_massive.log import get_logger
 from wrf_massive.store.base import Writer
 from wrf_massive.store.frames import frame_times, lead_indices
 from wrf_massive.store.zarr_store import layout as L
+from wrf_massive.store.zarr_store.layout import (
+    check_schema,
+    exclusive_lock,
+    get_data_arrays,
+    open_domain_group,
+    sim_index,
+)
 from wrf_massive.store.zarr_store.store import ZarrStore
 
 if TYPE_CHECKING:
     import zarr
 
     from wrf_massive.base import Simulation
-    from wrf_massive.store.base import StoreStage
 
 logger = get_logger("store.zarr")
 
-SIM_LOCK = ".zarr_store.lock"  # in the stage's work dir: outside the store, so copies of the store stay clean
 
-
-def _open(cfg: ZarrStore, stage_name: str, mode: str = "r") -> zarr.Group:
-    path = cfg.abs_path
-    if not (path / cfg.domain / "zarr.json").exists():
+def _open(store: ZarrStore, mode: str = "r") -> zarr.Group:
+    path = store.abs_path
+    if not (path / store.domain / "zarr.json").exists():
         raise RuntimeError(
-            f"Domain '{cfg.domain}' is not in the store {path}. Run `wrf-massive store init-domain --stage "
-            f"{stage_name} <sim dirs>` first."
+            f"Domain '{store.domain}' is not in the store {path}. Run `wrf-massive store init-domain -s <stage> "
+            f"<one sim dir with output>` and `wrf-massive store alloc-sims -s <stage> <sim dirs>` first."
         )
-    group = L.open_domain(path, cfg.domain, mode=mode)
-    if group.attrs.get("schema_version") != L.SCHEMA_VERSION:
-        raise RuntimeError(
-            f"Domain '{cfg.domain}' has schema version {group.attrs.get('schema_version')}, this wrf-massive writes "
-            f"version {L.SCHEMA_VERSION}."
-        )
+    group = open_domain_group(path, store.domain, mode=mode)
+    check_schema(group, f"Domain '{store.domain}' of {path}")
     return group
 
 
-def _sim_index(group: zarr.Group, s: Simulation, cfg: ZarrStore, stage_name: str) -> int:
-    idx = L.sim_index(group, s.name)
+def _require_sim_index(group: zarr.Group, store: ZarrStore, s: Simulation) -> int:
+    idx = sim_index(group, s.name)
     if idx is None:
         raise RuntimeError(
-            f"sim '{s.name}' is not initialized in domain '{cfg.domain}' of {cfg.abs_path}. Run `wrf-massive store "
-            f"init-domain --stage {stage_name} {s.sim_dir}` first."
+            f"sim '{s.name}' is not allocated in domain '{store.domain}' of {store.abs_path}. Run `wrf-massive store "
+            f"alloc-sims -s <stage> {s.sim_dir}` first."
         )
     return idx
 
@@ -67,26 +68,29 @@ def _leads(group: zarr.Group, s: Simulation, f: pathlib.Path) -> np.ndarray:
 
 
 @contextlib.contextmanager
-def session(cfg: ZarrStore, stage: StoreStage, s: Simulation, inputs: list[pathlib.Path]) -> Iterator[None]:
-    """Preflight checks (nothing is written if one fails), then hold the sim lock while the inputs are processed."""
-    group = _open(cfg, stage.name)
+def session(
+    store: ZarrStore, s: Simulation, work_dir: pathlib.Path, inputs: list[pathlib.Path], variables: list[str]
+) -> Iterator[None]:
+    """Preflight checks (nothing is written if one fails), then hold the sim lock in `work_dir` while the `inputs` of
+    sim `s` are processed into `variables`."""
+    group = _open(store)
 
     # 1. The domain matches the stage: same variables, static vars, tile and encodings as at init-domain
-    expected = set(stage.stored_vars(s)) - set(cfg.static_vars) - set(L.COORDS_2D)
-    have = set(L.data_vars(group))
+    expected = set(variables) - set(store.static_vars) - set(L.COORDS_2D)
+    have = set(get_data_arrays(group))
     if expected != have:
         raise RuntimeError(
-            f"Domain '{cfg.domain}' does not match stage '{stage.name}': variables only in the stage "
+            f"Domain '{store.domain}' does not match the stage: variables only in the stage "
             f"{sorted(expected - have)}, only in the store {sorted(have - expected)}."
         )
-    if set(group.attrs["static_vars"]) != set(cfg.static_vars):
-        raise RuntimeError(f"static_vars {cfg.static_vars} differ from the store's {group.attrs['static_vars']}.")
-    if list(group.attrs["tile"]) != list(cfg.tile):
-        raise RuntimeError(f"tile {cfg.tile} differs from the store's {group.attrs['tile']}.")
+    if set(group.attrs["static_vars"]) != set(store.static_vars):
+        raise RuntimeError(f"static_vars {store.static_vars} differ from the store's {group.attrs['static_vars']}.")
+    if list(group.attrs["tile"]) != list(store.tile):
+        raise RuntimeError(f"tile {store.tile} differs from the store's {group.attrs['tile']}.")
     differs = {
-        v: (group[v].attrs.get("encoding"), cfg.encoding_of(v).model_dump())
+        v: (group[v].attrs.get("encoding"), store.encoding_of(v).model_dump())
         for v in sorted(have)
-        if group[v].attrs.get("encoding") != cfg.encoding_of(v).model_dump()
+        if group[v].attrs.get("encoding") != store.encoding_of(v).model_dump()
     }
     if differs:
         raise RuntimeError(
@@ -94,8 +98,8 @@ def session(cfg: ZarrStore, stage: StoreStage, s: Simulation, inputs: list[pathl
             + "; ".join(f"{v}: store {a}, stage {b}" for v, (a, b) in differs.items())
         )
 
-    # 2. The sim is initialized
-    _sim_index(group, s, cfg, stage.name)
+    # 2. The sim is allocated
+    _require_sim_index(group, store, s)
 
     # 3. The inputs fit: on the lead time grid, after the spin-up, each file within one shard and no shard twice
     n_lead, shard_len = group.attrs["n_lead"], group.attrs["shard_len"]
@@ -117,33 +121,19 @@ def session(cfg: ZarrStore, stage: StoreStage, s: Simulation, inputs: list[pathl
         if shard in shards:
             raise RuntimeError(f"{f.name} and {shards[shard].name} would both write shard {shard}.")
         shards[shard] = f
-    if inputs:
-        _check_static(group, cfg, stage, inputs[0])
 
     # 4. No other job writes this sim (one writer per shard)
-    with L.exclusive_lock(stage.get_work_dir(s) / SIM_LOCK, f"Writing sim '{s.name}' to the store"):
+    with exclusive_lock(work_dir / L.SIM_LOCK, f"Writing sim '{s.name}' to the store"):
         yield
 
 
-def _check_static(group: zarr.Group, cfg: ZarrStore, stage: StoreStage, f: pathlib.Path) -> None:
-    """Grid and static fields of input `f`, as the stage outputs them (e.g. cropped), equal the stored ones (fields
-    not in the file itself are skipped)."""
-    for v, values in stage.input_static(f, [*L.COORDS_2D, *cfg.static_vars]).items():
-        stored = group[v][:]
-        if values.shape != stored.shape or not np.array_equal(values, stored, equal_nan=True):
-            raise RuntimeError(
-                f"'{v}' of {f.name} differs from the store's (shape {values.shape} vs {stored.shape}): another grid, "
-                f"domain or crop?"
-            )
-
-
-def is_done(cfg: ZarrStore, s: Simulation, inputs: list[pathlib.Path]) -> bool:
+def is_done(store: ZarrStore, s: Simulation, inputs: list[pathlib.Path]) -> bool:
     """Every frame of every input file is written."""
-    path = cfg.abs_path
-    if not (path / cfg.domain / "zarr.json").exists():
+    path = store.abs_path
+    if not (path / store.domain / "zarr.json").exists():
         return False
-    group = L.open_domain(path, cfg.domain)
-    idx = L.sim_index(group, s.name)
+    group = open_domain_group(path, store.domain)
+    idx = sim_index(group, s.name)
     if idx is None:
         return False
     row = group[L.WRITTEN][idx]
@@ -157,17 +147,17 @@ def is_done(cfg: ZarrStore, s: Simulation, inputs: list[pathlib.Path]) -> bool:
 class ZarrWriter(Writer):
     """Writes the frames of one input file into region `[sim, lead_time]` of each data array, then the mask."""
 
-    def __init__(self, cfg: ZarrStore, stage_name: str, s: Simulation, f: pathlib.Path):
+    def __init__(self, store: ZarrStore, s: Simulation, f: pathlib.Path):
         # Each worker process writes one file: Blosc threads on top would oversubscribe the CPUs. Set here, not at
         # import, so readers (e.g. an ML data loader) keep Blosc's threads.
         numcodecs.blosc.use_threads = False
-        self.cfg, self.f = cfg, f
-        self.group = _open(cfg, stage_name, mode="r+")
-        self.idx = _sim_index(self.group, s, cfg, stage_name)
+        self.store, self.f = store, f
+        self.group = _open(store, mode="r+")
+        self.idx = _require_sim_index(self.group, store, s)
         self.times = frame_times(f)
         self.leads = _leads(self.group, s, f)
         self.static = set(self.group.attrs["static_vars"])
-        self.arrays = {v: self.group[v] for v in L.data_vars(self.group)}
+        self.arrays = {v: self.group[v] for v in get_data_arrays(self.group)}
 
     def pending_frames(self, n: int) -> list[int]:
         if n != len(self.leads):
@@ -188,6 +178,7 @@ class ZarrWriter(Writer):
                 f"{self.f.name}: variables not in the store {sorted(names - set(self.arrays))}, store variables "
                 f"missing {sorted(set(self.arrays) - names)}."
             )
+        self._check_static(ds)
 
         l0 = int(self.leads[i0])
         for v, arr in self.arrays.items():
@@ -199,10 +190,25 @@ class ZarrWriter(Writer):
                     f"(staggered dims must be destaggered in postproc)."
                 )
             values = np.asarray(da.values, dtype=np.float32)
-            self.cfg.encoding_of(v).check(v, values)
+            self.store.encoding_of(v).check(v, values)
             # Edge tiles are padded with the NaN fill value, which FixedScaleOffset casts to int (cells outside the
             # grid, never read): silence that warning; real values were checked above
             with np.errstate(invalid="ignore"):
                 arr[self.idx, l0 : l0 + n] = values
         # Commit: only now the frames count as written (a crash before leaves them False and they are redone)
         self.group[L.WRITTEN][self.idx, l0 : l0 + n] = True
+
+    def _check_static(self, ds: xr.Dataset) -> None:
+        """The frames' grid and static fields (as written: e.g. cropped) equal the stored ones, so output of another
+        grid, domain or crop is refused before anything of it is written."""
+        for v in [*L.COORDS_2D, *self.static]:
+            if v not in ds.variables:
+                continue
+            values = np.asarray(ds[v].values, dtype=np.float32)
+            values = values.reshape(-1, *values.shape[-2:])[0]  # (y, x) of the first frame
+            stored = self.group[v][:]
+            if values.shape != stored.shape or not np.array_equal(values, stored, equal_nan=True):
+                raise RuntimeError(
+                    f"'{v}' of {self.f.name} differs from the store's (shape {values.shape} vs {stored.shape}): "
+                    f"another grid, domain or crop?"
+                )

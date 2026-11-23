@@ -5,6 +5,7 @@
 """NetCDFStore writer semantics on synthetic frames (no wrf-python needed)."""
 
 import pathlib
+import types
 
 import numpy as np
 import pandas as pd
@@ -16,16 +17,7 @@ from wrf_massive.store.netcdf import NetCDFStore
 
 INPUT = pathlib.Path("wrfout_aux_d01_2025-01-01_00:00:00")
 N = 4
-
-
-class _Stage:
-    """Stand-in for a postproc stage: the store only needs its work dir."""
-
-    def __init__(self, work_dir: pathlib.Path):
-        self.work_dir = work_dir
-
-    def get_work_dir(self, s) -> pathlib.Path:
-        return self.work_dir
+SIM = types.SimpleNamespace(sim_dir=pathlib.Path("/sims/sim_1"), name="sim_1")  # work dirs below are absolute
 
 
 def _frames(n: int = N) -> xr.Dataset:
@@ -41,9 +33,9 @@ def _frames(n: int = N) -> xr.Dataset:
     )
 
 
-def _write(store, stage, ds, chunks, fail_at=None):
+def _write(store, work_dir, ds, chunks, fail_at=None):
     """Write `ds` through the store's writer in consecutive pieces of the given sizes."""
-    with store.writer(stage, None, INPUT) as w:
+    with store.writer(SIM, work_dir, INPUT) as w:
         assert w.pending_frames(ds.sizes["time"]) == list(range(ds.sizes["time"]))
         i0 = 0
         for n in chunks:
@@ -59,39 +51,38 @@ def test_framewise_and_multiframe_writes_give_the_same_file(tmp_path, compressio
     ds = _frames()
     store = NetCDFStore(compression=compression, file_suffix="x")
     for chunks in ([1, 1, 1, 1], [2, 2], [1, 3], [N]):
-        stage = _Stage(tmp_path / "-".join(map(str, chunks)))
-        stage.work_dir.mkdir()
-        _write(store, stage, ds, chunks)
+        work_dir = tmp_path / "-".join(map(str, chunks))
+        _write(store, work_dir, ds, chunks)
 
-        (f_out,) = store.outputs(stage, None)
+        (f_out,) = store.outputs(SIM, work_dir)
         assert f_out.name == "wrfout_aux_d01_2025-01-01_00-00-00_x.nc"
         xr.testing.assert_identical(xr.open_dataset(f_out).load(), ds)
-        assert not list(stage.work_dir.glob(".*"))  # temp file renamed
-        assert store.is_done(stage, None, [INPUT])
+        assert not list(work_dir.glob(".*"))  # temp file renamed
+        assert store.is_done(SIM, work_dir, [INPUT])
 
 
 def test_failed_or_incomplete_writes_leave_no_output(tmp_path):
     """A failure mid-file, leaving the writer with frames missing, or writing frames out of order: an error, and
     neither an output nor a temp file remains, so a re-run starts the file again."""
-    store, stage, ds = NetCDFStore(), _Stage(tmp_path), _frames()
+    store, ds = NetCDFStore(), _frames()
     with pytest.raises(RuntimeError, match="processing failed"):
-        _write(store, stage, ds, [1, 1, 1, 1], fail_at=2)
-    with pytest.raises(RuntimeError, match="only 2 of 4 frames"), store.writer(stage, None, INPUT) as w:
+        _write(store, tmp_path, ds, [1, 1, 1, 1], fail_at=2)
+    with pytest.raises(RuntimeError, match="only 2 of 4 frames"), store.writer(SIM, tmp_path, INPUT) as w:
         w.pending_frames(N)
         w.write(ds.isel(time=slice(0, 2)), 0)
-    with pytest.raises(ValueError, match="expected frame 0, got 1"), store.writer(stage, None, INPUT) as w:
+    with pytest.raises(ValueError, match="expected frame 0, got 1"), store.writer(SIM, tmp_path, INPUT) as w:
         w.pending_frames(N)
         w.write(ds.isel(time=slice(1, 2)), 1)
-    assert not list(tmp_path.iterdir()) and not store.is_done(stage, None, [INPUT])
+    assert not list(tmp_path.iterdir()) and not store.is_done(SIM, tmp_path, [INPUT])
 
 
 def test_existing_output_is_skipped(tmp_path):
     """An existing output is complete by construction: nothing is pending and the file is left alone."""
-    store, stage = NetCDFStore(), _Stage(tmp_path)
-    _write(store, stage, _frames(), [N])
-    (f_out,) = store.outputs(stage, None)
+    store = NetCDFStore()
+    _write(store, tmp_path, _frames(), [N])
+    (f_out,) = store.outputs(SIM, tmp_path)
     mtime = f_out.stat().st_mtime_ns
-    with store.writer(stage, None, INPUT) as w:
+    with store.writer(SIM, tmp_path, INPUT) as w:
         assert w.pending_frames(N) == []
     assert f_out.stat().st_mtime_ns == mtime
 

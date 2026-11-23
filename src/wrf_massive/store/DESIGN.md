@@ -16,15 +16,15 @@ Where post-processed output goes. A postproc stage only reads and processes; its
 
 ```
 store/
-├── base.py         PostProcStore (session, is_done, writer), Writer, StoreStage protocol
-├── frames.py       frame times of input files, lead time indices, FrameTemplate
+├── base.py         PostProcStore (session, is_done, writer), Writer
+├── frames.py       frame times of input files, lead time indices, crop_xy
 ├── netcdf.py       NetCDFStore (writing and lazy frame-wise reading)
 ├── ingest.py       IngestStage: NetCDFStore output -> ZarrStore
 └── zarr_store/
     ├── store.py    ZarrStore config (zarr imported only when used)
     ├── encoding.py Lossless, BitRound, FixedScaleOffset -> zarr codecs
-    ├── layout.py   names, dims, attrs, locks
-    ├── init.py     init-domain
+    ├── layout.py   names, dims, attrs (as `L.WRITTEN` etc.), open_domain_group/get_data_arrays, schema check, locks
+    ├── init.py     init-domain, alloc-sims
     ├── write.py    session (preflight checks + sim lock), ZarrWriter, is_done
     ├── read.py     open_domain, hp_index, select_cells
     ├── verify.py   store verify
@@ -40,18 +40,21 @@ local writes were checked (below). `pull` needs the `rclone` binary.
 `PostProcStore` models are configuration only (pydantic, `extra="forbid"`, chosen by `kind`; `TStore` is the union
 used by `PostProcStage.store`). They are pickled to the workers; runtime state lives elsewhere:
 
-- `session(stage, s, inputs)`: context in the parent around processing all inputs of a sim (checks, locks).
-- `writer(stage, s, f)`: context in the worker yielding a `Writer` for input file `f`:
+- `session(s, work_dir, inputs, variables)`: context in the parent around processing all inputs of a sim into
+  `variables` (checks, locks).
+- `writer(s, work_dir, f)`: context in the worker yielding a `Writer` for input file `f`:
   `pending_frames(n)` (frames still to do) and `write(ds, i0)` (one or more consecutive frames starting at frame
   `i0` of `f`). Zarr commits per `write`; netCDF renames its temp file when the context is left.
-- `is_done(stage, s, inputs)`.
+- `is_done(s, work_dir, inputs)`.
 
-A stage writing into a store implements `StoreStage`: `store`, `stored_vars(s)` (the variables it writes),
-`store_template(s)` (one output frame and the file structure, to lay out a domain) and `input_static(f, names)`
-(an input's static fields as the stage outputs them, for the grid check). Both `PostProcStage` and
-`IngestStage` are `FileParallelStage`s: one input file per worker, started with `spawn` (zarr runs threads in the
-parent, and forking a multi-threaded process can deadlock), so stages must be importable by module name and scripts
-running them in parallel need an `if __name__ == "__main__":` guard.
+Stores never see the stage: it hands them plain values, the sim, its `work_dir` as configured (netCDF writes there,
+below `sims_root` if set; zarr keeps the sim lock there), its input files and output variables (`stored_vars(s)`). What
+a store checks about the output, it checks on the frames it is given. A stage has one method that produces its output,
+`output_frame(f, i)` (`PostProcStage`: read and process frame `i` of wrfout file `f`, crop; `IngestStage`: read and
+crop), used for writing and, by the CLI, to lay out a zarr domain; nothing store-specific is defined on stages. Both
+`PostProcStage` and `IngestStage` are `FileParallelStage`s: one input file per worker, started with `spawn` (zarr runs
+threads in the parent, and forking a multi-threaded process can deadlock), so stages must be importable by module name
+and scripts running them in parallel need an `if __name__ == "__main__":` guard.
 
 ## Zarr layout
 
@@ -135,23 +138,30 @@ and `p` BitRound 16, winds and humidity 12, turbulence fields 10 (−59 % vs. th
 
 ## Writing
 
-1. `wrf-massive store init-domain --stage NAME SIM_DIRS` (login node). Creates the store if needed and the domain
-   group from a template (the stage's `store_template`: one processed frame of the first sim with aux files, or the
-   first netCDF file for ingest), then appends the sims not yet in the domain by resizing `sim`. Metadata only, no
-   space reserved; idempotent; consolidates the domain group (never the root). A per-domain `fcntl` lock next to the
-   store (`<store>.<domain>.lock`) serializes runs for one domain; appending is safe while other sims are written
-   (no existing chunk key changes, `zarr.json` is replaced atomically). The global `--debug` makes it a dry run.
-2. `session` (before any frame is processed): the domain exists with the stage's variables, static vars, tile and
-   encodings; the sim is initialized; every input file lies on the lead time grid after `begin`, within one shard,
-   no shard twice; `XLAT`/`XLONG`/static fields of the input, as the stage outputs them (`input_static`, cropped),
-   equal the stored ones, so another grid, domain or crop is refused. Then an exclusive `fcntl` lock in the stage's
-   work dir (one job per sim) is held for the whole run.
-3. `ZarrWriter` maps frame times to lead times, writes each variable into region `[sim, lead_time]` and sets
-   `written` last: frames with `written = False` are redone after a crash (resume per frame). `is_done` = every frame
-   of every input file is written.
+1. `wrf-massive store init-domain --stage NAME SIM_DIR` (login node). Creates the store if needed and the domain
+   group with an empty `sim` dim. The CLI hands `init.init_domain` the store config, the sim, its input files (their
+   frame times give the interval and the frames per file, i.e. the shard length) and the stage's `output_frame`; the
+   first frame, exactly as it will be written, gives variables, dims, attrs, grid and static fields. Does nothing if
+   the domain exists.
+2. `wrf-massive store alloc-sims --stage NAME SIM_DIRS` (login node). Appends the sims not yet in the domain by
+   resizing `sim` and writing their `sim_*`/`time` entries; needs only the sims' configuration (`simulation.yaml`),
+   so sims can be allocated before WRF ran. Their lead time count must match the domain's. Idempotent.
 
-Invariants: only `init-domain` writes metadata; every shard and every `written` chunk `(1, shard_len)` has exactly
-one writer (one worker per input file, files aligned with shards, one job per sim).
+   Both write metadata only (no space reserved) and consolidate the domain group (never the root). A per-domain
+   `fcntl` lock next to the store (`<store>.<domain>.lock`) serializes them for one domain; they are meant to be run
+   by hand, one at a time, not from jobs. Appending is safe while other sims are written (no existing chunk key
+   changes, `zarr.json` is replaced atomically). The global `--debug` makes either a dry run.
+3. `session` (before any frame is processed): the domain exists with the stage's variables, static vars, tile and
+   encodings; the sim is allocated; every input file lies on the lead time grid after `begin`, within one shard,
+   no shard twice. Then an exclusive `fcntl` lock in the stage's work dir (one job per sim) is held for the whole run.
+4. `ZarrWriter` checks every `write`: frame times, variables, dims, and `XLAT`/`XLONG`/static fields of the frames equal
+   to the stored ones (so another grid, domain or crop is refused before any of it is written; a complete sim writes
+   nothing and is not checked). It maps frame times to lead times, writes each variable into region `[sim, lead_time]`
+   and sets `written` last: frames with `written = False` are redone after a crash (resume per frame). `is_done` = every
+   frame of every input file is written.
+
+Invariants: only `init-domain` and `alloc-sims` write metadata; every shard and every `written` chunk
+`(1, shard_len)` has exactly one writer (one worker per input file, files aligned with shards, one job per sim).
 
 Frame-wise writes into a multi-frame shard are read-modify-write: zarr reads the shard, re-encodes only the new
 frame's chunks (the others are copied as compressed bytes) and writes the whole shard to `<key>.<uuid>.partial`,
@@ -160,8 +170,8 @@ for 6-frame shards, no extra compute; memory ≈ one shard of one variable. Inge
 is written once. Stray `.partial` files of killed writers are removed by `store verify --clean`.
 
 `IngestStage(src=NetCDFStore(...), src_dir="4_postproc", store=ZarrStore(...))` copies existing netCDF output
-(`NetCDFStore.root` reads `<root>/<sim name>/<src_dir>` of another workspace), one file per worker, one variable
-loaded at a time; it also reads single-frame files of older versions that have a scalar `time`.
+(`NetCDFStore.sims_root` reads `<sims_root>/<sim name>/<src_dir>` of another workspace), one file per worker, one
+variable loaded at a time; it also reads single-frame files of older versions that have a scalar `time`.
 
 ## Reading and copies
 

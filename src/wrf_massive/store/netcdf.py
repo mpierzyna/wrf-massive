@@ -20,7 +20,7 @@ from wrf_massive.log import get_logger
 from wrf_massive.store.base import PostProcStore, Writer
 
 if TYPE_CHECKING:
-    from wrf_massive.base import Simulation, Stage
+    from wrf_massive.base import Simulation
 
 logger = get_logger("store.netcdf")
 
@@ -36,23 +36,21 @@ class NetCDFStore(PostProcStore):
     kind: Literal["netcdf"] = "netcdf"
     compression: bool = True  # zlib
     file_suffix: str = "proc"  # appended to the input filename to mark post-processed files
-    # If set, files are in `<root>/<sim name>/<work dir>` instead of the sim's own work dir, e.g. to read the output
-    # of the same sims in another (old) workspace
-    root: TPath | None = None
+    # If set, files are in `<sims_root>/<sim name>/<work dir>` instead of the sim's own work dir, e.g. to read the
+    # output of the same sims in another (old) workspace
+    sims_root: TPath | None = None
 
-    def output_dir(self, stage: Stage, s: Simulation, work_dir: pathlib.Path | None = None) -> pathlib.Path:
-        """Dir of the files: the stage's work dir (or `work_dir`, relative to the sim dir), below `root` if set."""
-        if self.root is not None:
-            return pathlib.Path(self.root) / s.name / (work_dir or stage.work_dir)
-        return stage.get_work_dir(s) if work_dir is None else s.sim_dir / work_dir
+    def output_dir(self, s: Simulation, work_dir: pathlib.Path) -> pathlib.Path:
+        """Dir of the files of sim `s` written by a stage with `work_dir`: in the sim dir, or below `sims_root`."""
+        return (pathlib.Path(self.sims_root) / s.name if self.sims_root is not None else s.sim_dir) / work_dir
 
-    def output_path(self, stage: Stage, s: Simulation, f: pathlib.Path) -> pathlib.Path:
+    def output_path(self, s: Simulation, work_dir: pathlib.Path, f: pathlib.Path) -> pathlib.Path:
         # Replace `:` of the WRF date in the input name, which causes problems on Windows storage
-        return self.output_dir(stage, s) / f"{f.name.replace(':', '-')}_{self.file_suffix}.nc"
+        return self.output_dir(s, work_dir) / f"{f.name.replace(':', '-')}_{self.file_suffix}.nc"
 
-    def outputs(self, stage: Stage, s: Simulation, work_dir: pathlib.Path | None = None) -> list[pathlib.Path]:
+    def outputs(self, s: Simulation, work_dir: pathlib.Path) -> list[pathlib.Path]:
         """Complete output files of simulation `s` (temp files start with a dot and are not matched)."""
-        return sorted(self.output_dir(stage, s, work_dir).glob(f"wrfout_*{self.file_suffix}.nc"))
+        return sorted(self.output_dir(s, work_dir).glob(f"wrfout_*{self.file_suffix}.nc"))
 
     @staticmethod
     def read_frames(f: pathlib.Path, i0: int = 0, n: int | None = None) -> xr.Dataset:
@@ -65,13 +63,13 @@ class NetCDFStore(PostProcStore):
             ds = ds.expand_dims("time")  # to every data variable; coordinates (XLAT/XLONG) stay as they are
         return ds.isel(time=slice(i0, None if n is None else i0 + n))
 
-    def is_done(self, stage: Stage, s: Simulation, inputs: list[pathlib.Path]) -> bool:
-        return all(self.output_path(stage, s, f).exists() for f in inputs)
+    def is_done(self, s: Simulation, work_dir: pathlib.Path, inputs: list[pathlib.Path]) -> bool:
+        return all(self.output_path(s, work_dir, f).exists() for f in inputs)
 
     @contextlib.contextmanager
-    def writer(self, stage: Stage, s: Simulation, f: pathlib.Path) -> Iterator[Writer]:
-        f_out = self.output_path(stage, s, f)
-        f_out.parent.mkdir(parents=True, exist_ok=True)  # below `root`, not created as a work dir
+    def writer(self, s: Simulation, work_dir: pathlib.Path, f: pathlib.Path) -> Iterator[Writer]:
+        f_out = self.output_path(s, work_dir, f)
+        f_out.parent.mkdir(parents=True, exist_ok=True)  # e.g. below `sims_root`, which is not a work dir
         w = _NetCDFWriter(f_out, compression=self.compression)
         try:
             yield w

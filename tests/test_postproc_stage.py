@@ -97,7 +97,7 @@ def _run(work_dir: pathlib.Path, fixture_dir: pathlib.Path = WRFOUT_DIR, stage_c
     pp = stage_cls(work_dir=work_dir, wrfout_dir=fixture_dir.name, domain=1, store=store, **kwargs)
     s = _simulation(fixture_dir)
     pp.run(s)
-    return pp, pp.store.outputs(pp, s)
+    return pp, pp.store.outputs(s, pp.work_dir)
 
 
 # --- Inputs and reading --------------------------------------------------------------------------------------------
@@ -276,7 +276,7 @@ def test_stage_fully_executed(tmp_path):
         pp.run(s)
         assert pp.is_done(s)
 
-        inputs, outputs = pp.get_inputs(s), pp.store.outputs(pp, s)
+        inputs, outputs = pp.get_inputs(s), pp.store.outputs(s, pp.work_dir)
         assert len(outputs) == len(inputs) == 2
 
         expected = {var_name(v) for v in pp.extract_vars} | {name for fn in postproc_fns for name in fn.returns}
@@ -312,7 +312,7 @@ def test_framewise_output_matches_whole_file(tmp_path):
         inputs = pp.get_inputs(_simulation(WRFOUT_DIR))
         assert len(outputs) == len(inputs) > 0
         for f_in, f_out in zip(inputs, outputs):
-            whole = pp._process_frame(f_in, None)
+            whole = pp.output_frame(f_in, None)
             assert whole.sizes["time"] > 1  # the fixtures must exercise appending
             f_whole = tmp_path / f"whole_{f_out.name}"  # written in one go, as before frame-wise processing
             whole.to_netcdf(f_whole, engine="h5netcdf")

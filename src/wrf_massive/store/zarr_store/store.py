@@ -18,22 +18,15 @@ from wrf_massive.store.base import PostProcStore, Writer
 from wrf_massive.store.zarr_store.encoding import Encoding, Lossless
 
 if TYPE_CHECKING:
-    from wrf_massive.base import Simulation, Stage
-
-
-def zarr_store_of(stage: Stage) -> ZarrStore:
-    """The `ZarrStore` a stage writes to, or a ValueError naming the stage."""
-    store = getattr(stage, "store", None)
-    if not isinstance(store, ZarrStore):
-        raise ValueError(f"Stage '{stage.name}' does not write to a ZarrStore (store: {type(store).__name__}).")
-    return store
+    from wrf_massive.base import Simulation
 
 
 class ZarrStore(PostProcStore):
     """One domain group of a zarr store that holds the post-processed output of many domains (see DESIGN.md).
 
-    The domain must be laid out with `wrf-massive store init-domain` before any sim is written. Frames are written
-    straight into their region `[sim, lead_time]`; the `written` mask records which frames are complete.
+    The domain must be laid out with `wrf-massive store init-domain` and the sim allocated with `wrf-massive store
+    alloc-sims` before the sim is written. Frames are written straight into their region `[sim, lead_time]`; the
+    `written` mask records which frames are complete.
     """
 
     kind: Literal["zarr"] = "zarr"
@@ -51,20 +44,23 @@ class ZarrStore(PostProcStore):
         """The store path made absolute (relative paths are relative to the workspace root, the cwd of commands)."""
         return pathlib.Path(self.path).absolute()
 
+    # zarr is imported only here, when the store is used, so configs load without the `store` extra
     @contextlib.contextmanager
-    def session(self, stage: Stage, s: Simulation, inputs: list[pathlib.Path]) -> Iterator[None]:
+    def session(
+        self, s: Simulation, work_dir: pathlib.Path, inputs: list[pathlib.Path], variables: list[str]
+    ) -> Iterator[None]:
         from wrf_massive.store.zarr_store.write import session
 
-        with session(self, stage, s, inputs):
+        with session(self, s, s.sim_dir / work_dir, inputs, variables):
             yield
 
-    def is_done(self, stage: Stage, s: Simulation, inputs: list[pathlib.Path]) -> bool:
+    def is_done(self, s: Simulation, work_dir: pathlib.Path, inputs: list[pathlib.Path]) -> bool:
         from wrf_massive.store.zarr_store.write import is_done
 
         return is_done(self, s, inputs)
 
     @contextlib.contextmanager
-    def writer(self, stage: Stage, s: Simulation, f: pathlib.Path) -> Iterator[Writer]:
+    def writer(self, s: Simulation, work_dir: pathlib.Path, f: pathlib.Path) -> Iterator[Writer]:
         from wrf_massive.store.zarr_store.write import ZarrWriter
 
-        yield ZarrWriter(self, stage.name, s, f)
+        yield ZarrWriter(self, s, f)

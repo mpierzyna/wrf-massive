@@ -32,7 +32,9 @@ HP_ORDER = 23  # HEALPix order of `hp_ipix` (≈ 0.78 m cells)
 WRITTEN = "written"
 TIME_UNITS = "seconds since 1970-01-01 00:00:00"
 CHUNK_KEYS = {"name": "default", "separator": "."}  # flat shard files, one directory per array (inodes)
-SIM_CHUNK = 64  # chunk length along `sim` of the small per-sim arrays (written by init-domain only)
+SIM_CHUNK = 64  # chunk length along `sim` of the small per-sim arrays (written by alloc-sims only)
+SIM_LOCK = ".zarr_store.lock"  # in the stage's work dir: outside the store, so copies of the store stay clean
+MANIFEST = ".wrf-massive-pull.json"  # in the root of a copy made by `store pull`
 
 # Arrays of a domain group that are not data variables
 NON_DATA = {"lead_time", "time", "sim_name", "sim_begin", "sim_settings", WRITTEN, "hp_ipix", *COORDS_2D}
@@ -42,12 +44,19 @@ def open_root(path: pathlib.Path, mode: str = "r") -> zarr.Group:
     return zarr.open_group(store=str(path), mode=mode, use_consolidated=False)
 
 
-def open_domain(path: pathlib.Path, domain: str, mode: str = "r") -> zarr.Group:
+def check_schema(group: zarr.Group, what: str) -> None:
+    """Raise unless `group` (the root or a domain group) has the schema version this wrf-massive writes."""
+    version = group.attrs.get("schema_version")
+    if version != SCHEMA_VERSION:
+        raise RuntimeError(f"{what} has schema version {version}, this wrf-massive writes version {SCHEMA_VERSION}.")
+
+
+def open_domain_group(path: pathlib.Path, domain: str, mode: str = "r") -> zarr.Group:
     """The domain group. Its consolidated metadata is not used: arrays' own `zarr.json` are authoritative."""
     return zarr.open_group(store=str(path), path=domain, mode=mode, use_consolidated=False)
 
 
-def data_vars(group: zarr.Group) -> list[str]:
+def get_data_arrays(group: zarr.Group) -> list[str]:
     """Names of the time-dependent data arrays of a domain group (self-describing via their dimension names)."""
     return sorted(
         n for n, a in group.arrays() if n not in NON_DATA and tuple(a.metadata.dimension_names[:2]) == DIMS_2D[:2]
@@ -94,5 +103,5 @@ def exclusive_lock(path: pathlib.Path, what: str) -> Iterator[None]:
 
 
 def domain_lock_path(path: pathlib.Path, domain: str) -> pathlib.Path:
-    """Lock file of `init-domain` for one domain: next to the store, so copies of the store stay clean."""
+    """Lock file of `init-domain`/`alloc-sims` for one domain: next to the store, so copies of the store stay clean."""
     return path.parent / f"{path.name}.{domain}.lock"

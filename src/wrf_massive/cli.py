@@ -466,24 +466,54 @@ def store_group():
 
 
 @store_group.command("init-domain")
-@click.option("--stage", "stage_name", required=True, help="Stage in pipeline.py that writes to a ZarrStore.")
-@click.argument("sim_dirs", type=click.Path(exists=True, file_okay=False), nargs=-1)
+@click.option("--stage", "-s", "stage_name", required=True, help="Stage in pipeline.py that writes to a ZarrStore.")
+@click.argument("sim_dir", type=click.Path(exists=True, file_okay=False))
 @pass_state
-def store_init_domain(state: CliState, stage_name: str, sim_dirs: Tuple[str, ...]):
-    """Add the domain of the given postproc stage and the given sims to the store.
+def store_init_domain(state: CliState, stage_name: str, sim_dir: str):
+    """Create the domain of the given stage in its store, laid out from the output of SIM_DIR.
 
-    Creates a new store if this is the first domain, appends the domain to an existing store otherwise, and appends
-    sims not yet in the domain. Creating a domain takes its layout from one processed frame of the first given sim
-    with output. Only metadata is written; no space is reserved. With `wrf-massive --debug`, only prints what would
-    be done.
+    SIM_DIR is one sim with output (postproc: wrfout aux files; ingest: netCDF files); its first frame is processed
+    to get the variables, grid and static fields. Creates the store if this is the first domain. The domain holds no
+    sims yet: add them with `store alloc-sims`. Only metadata is written. Does nothing if the domain exists. With
+    `wrf-massive --debug`, only prints what would be done.
     """
-    sim_dirs = _require_sim_dirs(sim_dirs)
+    sim_dir = _abspath(sim_dir)
     stage = _zarr_stage(state.pipeline, stage_name)
     from wrf_massive.store.zarr_store.init import init_domain  # needs zarr: only here
 
-    sims = [Simulation.from_disk(d) for d in sim_dirs]
+    s = Simulation.from_disk(sim_dir)
     try:
-        report = init_domain(stage, sims, dry_run=state.debug)
+        inputs = stage.get_inputs(s)
+    except FileNotFoundError:
+        inputs = []  # init_domain names the sim without output
+    # The layout comes from the stage's own output: one frame exactly as the stage writes it
+    first_frame = lambda f: stage.output_frame(f, 0)  # noqa: E731
+    _echo_report(lambda: init_domain(stage.store, s, inputs, first_frame, dry_run=state.debug))
+
+
+@store_group.command("alloc-sims")
+@click.option("--stage", "-s", "stage_name", required=True, help="Stage in pipeline.py that writes to a ZarrStore.")
+@click.argument("sim_dirs", type=click.Path(exists=True, file_okay=False), nargs=-1)
+@pass_state
+def store_alloc_sims(state: CliState, stage_name: str, sim_dirs: Tuple[str, ...]):
+    """Allocate SIM_DIRS in the domain of the given stage, so their post-processing can write into the store.
+
+    The domain must exist (`store init-domain`). Needs only the sims' configuration, not their output, so sims can
+    be allocated before WRF ran. Sims already in the domain are skipped. Only metadata is written; data takes space
+    once written. With `wrf-massive --debug`, only prints what would be done.
+    """
+    sim_dirs = _require_sim_dirs(sim_dirs)
+    stage = _zarr_stage(state.pipeline, stage_name)
+    from wrf_massive.store.zarr_store.init import alloc_sims  # needs zarr: only here
+
+    sims = [Simulation.from_disk(d) for d in sim_dirs]
+    _echo_report(lambda: alloc_sims(stage.store, sims, dry_run=state.debug))
+
+
+def _echo_report(fn) -> None:
+    """Print the report lines of a store command; its ValueError/RuntimeError become a ClickException."""
+    try:
+        report = fn()
     except (ValueError, RuntimeError) as e:
         raise click.ClickException(str(e)) from e
     for line in report:
@@ -491,7 +521,7 @@ def store_init_domain(state: CliState, stage_name: str, sim_dirs: Tuple[str, ...
 
 
 @store_group.command("verify")
-@click.option("--stage", "stage_name", default=None, help="Stage in pipeline.py whose ZarrStore to check.")
+@click.option("--stage", "-s", "stage_name", default=None, help="Stage in pipeline.py whose ZarrStore to check.")
 @click.option(
     "--path",
     "store_path",
@@ -517,8 +547,8 @@ def store_verify(state: CliState, stage_name, store_path, domains, clean, sim_di
 
     sims = None
     if stage_name is not None:
-        cfg = _zarr_stage(state.pipeline, stage_name).store
-        store_path, domains = cfg.abs_path, domains or (cfg.domain,)
+        store = _zarr_stage(state.pipeline, stage_name).store
+        store_path, domains = store.abs_path, domains or (store.domain,)
         sims = [Simulation.from_disk(d).name for d in _require_sim_dirs(sim_dirs)] if sim_dirs else None
     elif sim_dirs:
         raise click.UsageError("SIM_DIRS need --stage.")
