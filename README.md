@@ -162,4 +162,4 @@ metadata and the install instructions in this README, then commits and tags.
 ## How to cite
 When using wrf-massive, please cite it either using the `./CITATION.cff` file or the following information:
 
-> Pierzyna, M. (2026). *wrf-massive: flexible, scalable orchestration of WRF simulations* (Version 1.0.0) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24113829
+> Pierzyna, M. (2026). *wrf-massive: flexible, scalable orchestration of WRF simulations* (Version 2.4.1) [Computer software]. Zenodo. https://doi.org/10.5281/zenodo.24755392
