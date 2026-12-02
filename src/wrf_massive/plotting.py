@@ -2,21 +2,23 @@
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-"""Small plotting helpers for WRF/WPS artifacts."""
+"""Small plotting helpers for WRF/WPS artifacts and simulation sets."""
 
 from __future__ import annotations
 
+import datetime
 import pathlib
-from typing import TYPE_CHECKING, Tuple
+from typing import TYPE_CHECKING, Sequence, Tuple
 
-import click
 import xarray as xr
 
 if TYPE_CHECKING:
     from matplotlib.axes import Axes
 
+    from wrf_massive.base import Simulation
 
-def plot_domain(
+
+def plot_domain_geo_em(
     geo_em_path: str | pathlib.Path,
     ax: "Axes | None" = None,
     cmap: str = "terrain",
@@ -87,33 +89,80 @@ def plot_domain(
     return ax
 
 
-@click.group()
-def cli():
-    """Plotting utilities for WRF/WPS artifacts."""
+def plot_domain_nml(namelist: str | pathlib.Path | None, args: Sequence[str] = (), save_file: str = "domains.png"):
+    """Plot the domain layout of a WPS namelist without running geogrid.
+
+    Runs `plot_domains.py` from WPS v4.7.0 (Anthony Islas, 2025; vendored in `wrf_massive/third_party/`) on
+    `namelist`, saving to `save_file` when no interactive display is available. `args` are further command line
+    arguments of the script, e.g. `["--info", "15"]`; they come last, so they override `namelist`/`save_file`
+    (`-n`/`-s`). Without `namelist`, only `args` are passed (e.g. `["--help"]`). The script only has a `__main__`
+    block, so it is run as a module with the arguments in `sys.argv`.
+    """
+    import runpy
+    import sys
+
+    defaults = [] if namelist is None else ["-n", str(namelist), "-s", str(save_file)]
+    argv = sys.argv
+    sys.argv = ["wrf-massive plot domain-nml", *defaults, *args]
+    try:
+        runpy.run_module("wrf_massive.third_party.plot_domains", run_name="__main__")
+    finally:
+        sys.argv = argv
 
 
-@cli.command("domain")
-@click.argument("geo_em_path", type=click.Path(exists=True, dir_okay=False))
-@click.option("--cmap", default="terrain", show_default=True, help="Matplotlib colormap for terrain height.")
-@click.option("--coastlines/--no-coastlines", default=True, show_default=True, help="Draw coastlines.")
-@click.option("--coastline-resolution", type=click.Choice(["10m", "50m", "110m"]), default="10m", show_default=True)
-@click.option("--gridlines/--no-gridlines", default=True, show_default=True, help="Draw labelled lat/lon gridlines.")
-def domain_cmd(geo_em_path, cmap, coastlines, coastline_resolution, gridlines):
-    """Plot the terrain of a WPS domain from its GEO_EM_PATH (a geo_em.dNN.nc file)."""
+def plot_sim_timeline(
+    sims: Sequence["Simulation"],
+    start: datetime.datetime | None = None,
+    end: datetime.datetime | None = None,
+    title: str | None = None,
+    ax: "Axes | None" = None,
+    figsize: Tuple[float, float] = (10, 1.5),
+    savefig: str | pathlib.Path | None = None,
+) -> "Axes":
+    """Plot which part of a period is covered by simulations.
 
-    geo_em_path = pathlib.Path(geo_em_path)
-    output = geo_em_path.with_name(geo_em_path.stem + "_domain.png")
+    The period `[start, end]` is drawn light grey, the usable window `[begin, end]` of each simulation (warm-up
+    excluded) orange on top of it.
 
-    plot_domain(
-        geo_em_path,
-        cmap=cmap,
-        add_coastlines=coastlines,
-        coastline_resolution=coastline_resolution,
-        add_gridlines=gridlines,
-        savefig=output,
-    )
-    click.echo(f"-> Saved domain plot to {output}")
+    Parameters
+    ----------
+    sims : simulations to draw.
+    start, end : bounds of the timeline. Default: earliest `begin` and latest `end` of `sims`. Windows outside the
+        bounds are cut off.
+    title : axes title; no title if ``None``.
+    ax : existing axes to draw on; a new figure/axes is created if ``None``.
+    figsize : figure size when creating a new axes.
+    savefig : if given, save the figure to this path (tight bbox).
 
+    Returns
+    -------
+    matplotlib.axes.Axes
+        The axes drawn on; the figure is available as ``ax.figure``.
+    """
+    import matplotlib.dates as mdates
+    import matplotlib.pyplot as plt
 
-if __name__ == "__main__":
-    cli()
+    if not sims:
+        raise ValueError("No simulations to plot.")
+    start = start if start is not None else min(s.begin for s in sims)
+    end = end if end is not None else max(s.end for s in sims)
+    if start >= end:
+        raise ValueError(f"Timeline start {start} must be before its end {end}.")
+
+    if ax is None:
+        _, ax = plt.subplots(figsize=figsize)
+    ax.axvspan(start, end, color="lightgrey", linewidth=0)
+    for s in sims:
+        ax.axvspan(s.begin, s.end, color="C1", linewidth=0)
+    ax.set_xlim(start, end)
+    ax.set_yticks([])
+    locator = mdates.AutoDateLocator()
+    ax.xaxis.set_major_locator(locator)
+    ax.xaxis.set_major_formatter(mdates.ConciseDateFormatter(locator))
+    if title is not None:
+        ax.set_title(title)
+
+    if savefig is not None:
+        ax.figure.savefig(savefig, bbox_inches="tight", dpi=150)
+
+    return ax

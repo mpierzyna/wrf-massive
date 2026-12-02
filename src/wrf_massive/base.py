@@ -61,12 +61,15 @@ class Resources(pydantic.BaseModel):
     ----
     - Python processes typically need 1 task, n CPUs
     - MPI programs typically need n tasks, 1 CPU per task
+    - `n_tasks` is the total over all `n_nodes` (SLURM `--ntasks`); only MPI programs can span several nodes
     """
 
-    n_tasks: int  # number of tasks
+    n_tasks: int  # number of tasks (in total, over all nodes)
     cpus_per_task: int  # number of CPUs per task
     mem_per_cpu: str  # memory per CPU (e.g. "4G", "800M")
+    n_nodes: int = pydantic.Field(default=1, gt=0)  # number of nodes (SLURM `--nodes`)
     walltime: datetime.timedelta | None = None  # maximum walltime
+    partition: str | None = None  # SLURM `--partition`; overrides the job file's `#SBATCH --partition`, None keeps it
     max_concurrent: int | None = pydantic.Field(default=None, gt=0)
     # If set, caps the number of concurrently RUNNING jobs for this stage at this value,
     # independent of available CPU/core headroom. Implemented via SLURM's
@@ -80,14 +83,13 @@ class Resources(pydantic.BaseModel):
 
 
 class Stage(pydantic.BaseModel, abc.ABC):
-
     work_dir: TPath  # if relative, relative to sim_dir
     resources: Resources | None = None  # resources required by this stage
 
     # Run this stage's work dir on fast temporary storage (ramdisk, node-local or shared scratch).
-    # The work dir is moved to `<tmp_work_root>/<sim.name>/<work_dir>` and the original path becomes
-    # a symlink to it, so stage implementations need no changes at all: `get_work_dir()` keeps
-    # returning the same path and the filesystem does the redirection. See `Stage.tmp_work_dir`.
+    # The work dir is moved to `<tmp_work_root>/<workspace>/<sim.name>/<work_dir>` (see `tmp_dir.tmp_sim_dir`) and
+    # the original path becomes a symlink to it, so stage implementations need no changes at all: `get_work_dir()`
+    # keeps returning the same path and the filesystem does the redirection. See `Stage.tmp_work_dir`.
     tmp_work_root: TPathExists | None = None  # None disables the mechanism entirely
     tmp_teardown_globs: List[str] | None = None  # None moves the whole dir back, else only these globs
     tmp_skip_teardown: bool = False  # leave results in tmp even on success (debugging, shared scratch)
@@ -130,7 +132,7 @@ class Stage(pydantic.BaseModel, abc.ABC):
     def _check_tmp_work_dir_allowed(self, s: Simulation) -> None:
         """Raise if this stage's work dir must never be relocated to temporary storage."""
         if self.work_dir.is_absolute():
-            # `tmp_root / s.name / <absolute>` collapses to the absolute path itself -> self-symlink
+            # `<tmp sim dir> / <absolute>` collapses to the absolute path itself -> self-symlink
             raise ValueError(
                 f"Stage '{self.name}' has an absolute work_dir ('{self.work_dir}'), "
                 "which cannot be run in a tmp work dir."
@@ -368,7 +370,7 @@ class Pipeline:
         # Run stages
         n = len(stages)
         for i, name in enumerate(stages):
-            logger.info(f"Entering stage #{i+1}/{n}: {name}")
+            logger.info(f"Entering stage #{i + 1}/{n}: {name}")
             self.run_stage(s=s, name=name, force_setup=force_setup, force_run=force_run)
 
     def teardown_stage(self, s: Simulation, name: str, all_files: bool = False) -> bool:
@@ -397,7 +399,7 @@ class Pipeline:
         # Tear down stages
         n = len(stages)
         for i, name in enumerate(stages):
-            logger.info(f"Tearing down stage #{i+1}/{n}: {name}")
+            logger.info(f"Tearing down stage #{i + 1}/{n}: {name}")
             if self.teardown_stage(s=s, name=name, all_files=all_files):
                 logger.info(f"Stage '{name}' moved back from tmp storage.")
 

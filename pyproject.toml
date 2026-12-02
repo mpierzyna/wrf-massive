@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "wrf_massive"
-version = "1.0.0"
+version = "2.4.1"
 authors = [{ name = "Maximilian Pierzyna", email = "mail@maximilian-pierzyna.de" }]
 description = "Flexible, scalable orchestration of WRF simulations"
 readme = "README.md"
@@ -29,22 +29,36 @@ dependencies = [
     "scipy>=1.17.1",
     "seaborn>=0.13.2",
     "tqdm>=4.67.3",
-    "wrf-python", # requires gfortran compiler!
     "xarray>=2026.4.0",
 ]
 
+[project.optional-dependencies]
+# Postprocessing stages (stages/postproc, e.g. Cn2PostProcStage) need wrf-python, which requires a Fortran compiler
+postproc = ["wrf-python"]
+# Zarr store of post-processed output (wrf_massive.store.zarr_store); zarr pinned to the version whose partial-shard
+# writes and atomic local writes were checked (see store/DESIGN.md)
+store = ["zarr>=3.4.2", "healpy>=1.18"]
+# `store view`: web viewer of a zarr store
+viewer = ["wrf_massive[store]", "streamlit>=1.50"]
+
 [project.scripts]
-wrf-plot = "wrf_massive.plotting:cli"
+wrf-massive = "wrf_massive.cli:main"
 
 [tool.uv.sources]
 wrf-python = { git = "https://github.com/NCAR/wrf-python", tag = "v1.4.2" }
 
 [tool.ruff]
 line-length = 120  # align with pycharm
+extend-exclude = ["src/wrf_massive/third_party"]  # vendored, kept unchanged
+
+[tool.black]
+line-length = 120
+target-version = ["py312"]  # match requires-python
+extend-exclude = "src/wrf_massive/third_party/"  # vendored, kept unchanged
 
 # Release: `uvx bump-my-version bump patch|minor|major` updates the files below, commits and tags
 [tool.bumpversion]
-current_version = "1.0.0"
+current_version = "2.4.1"
 commit = true
 tag = true
 tag_name = "v{new_version}"
@@ -81,6 +95,17 @@ date-released: "{now:%Y-%m-%d}\""""
 filename = "CITATION.cff"
 search = "/tree/v{current_version}"
 replace = "/tree/v{new_version}"
+
+# The install instructions in README.md point to the latest release tag
+[[tool.bumpversion.files]]
+filename = "README.md"
+search = "wrf-massive@v{current_version}"
+replace = "wrf-massive@v{new_version}"
+
+[[tool.bumpversion.files]]
+filename = "README.md"
+search = "git -C submodules/wrf-massive checkout v{current_version}"
+replace = "git -C submodules/wrf-massive checkout v{new_version}"
 
 [dependency-groups]
 dev = [

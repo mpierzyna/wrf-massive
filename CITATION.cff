@@ -2,11 +2,11 @@ cff-version: 1.2.0
 message: "If you use this software, please cite it using the metadata from this file."
 type: software
 title: "wrf-massive: flexible, scalable orchestration of WRF simulations"
-version: 1.0.0
-date-released: "2026-11-10"
+version: 2.4.1
+date-released: "2026-11-23"
 license: [GPL-3.0-or-later, MIT]
 repository-code: "https://github.com/mpierzyna/wrf-massive"
-url: "https://github.com/mpierzyna/wrf-massive/tree/v1.0.0"
+url: "https://github.com/mpierzyna/wrf-massive/tree/v2.4.1"
 doi: 10.5281/zenodo.24113829
 authors:
   - family-names: Pierzyna
@@ -24,3 +24,12 @@ references:
     license: MIT
     url: "https://github.com/HarishBaki/EU_SCORES_project"
     notes: "Vtable.CERRA, setup_wps.sh and run_wps.sh in src/wrf_massive/stages/wps/ are derived from this work."
+  - type: software
+    title: "WRF Preprocessing System (WPS), plot_domains.py"
+    authors:
+      - family-names: Islas
+        given-names: Anthony
+    year: 2025
+    license: MIT
+    url: "https://github.com/wrf-model/WPS/blob/release-v4.7.0/util/plot_domains.py"
+    notes: "src/wrf_massive/third_party/plot_domains.py is an unchanged copy of util/plot_domains.py of WPS v4.7.0, except for the added copyright information."

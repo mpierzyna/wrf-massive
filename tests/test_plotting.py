@@ -2,15 +2,21 @@
 #
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+import datetime
+import pathlib
+
 import matplotlib
 
 matplotlib.use("Agg")  # headless, no display needed
 
+import matplotlib.dates as mdates
 import numpy as np
 import xarray as xr
 from click.testing import CliRunner
 
-from wrf_massive.plotting import cli, plot_domain
+from wrf_massive.cli import main
+from wrf_massive.base import Simulation
+from wrf_massive.plotting import plot_domain_geo_em, plot_sim_timeline
 
 
 def _make_geo_em(path):
@@ -29,28 +35,153 @@ def _make_geo_em(path):
     ds.to_netcdf(path)
 
 
-def test_plot_domain_returns_axes(tmp_path):
+def test_domain_geo_em(tmp_path):
+    """The geo_em domain plot, directly and via the CLI (output auto-derived next to the file as <stem>_domains.png)."""
     geo = tmp_path / "geo_em.d01.nc"
     _make_geo_em(geo)
-    ax = plot_domain(geo, add_coastlines=False)
+    ax = plot_domain_geo_em(geo, add_coastlines=False)
     assert ax.collections  # pcolormesh drew a QuadMesh
     assert "geo_em.d01.nc" in ax.get_title()
     assert "2 km" in ax.get_title()  # DX=2000 m -> 2 km, 7x5 grid
 
-
-def test_plot_domain_savefig(tmp_path):
-    geo = tmp_path / "geo_em.d01.nc"
-    _make_geo_em(geo)
-    out = tmp_path / "domain.png"
-    plot_domain(geo, add_coastlines=False, savefig=out)
-    assert out.exists() and out.stat().st_size > 0
-
-
-def test_cli_domain(tmp_path):
-    geo = tmp_path / "geo_em.d01.nc"
-    _make_geo_em(geo)
-    result = CliRunner().invoke(cli, ["domain", str(geo), "--no-coastlines"])
+    result = CliRunner().invoke(main, ["plot", "domain-geo-em", str(geo), "--no-coastlines"])
     assert result.exit_code == 0, result.output
-    # output is auto-derived next to the geo_em file as <stem>_domain.png
-    out = tmp_path / "geo_em.d01_domain.png"
+    out = tmp_path / "geo_em.d01_domains.png"
     assert out.exists() and out.stat().st_size > 0
+
+
+def test_cli_domain_nml(tmp_path, monkeypatch):
+    """`plot domain-nml NAMELIST` runs the vendored WPS plot_domains.py, saving to domains.png by default and passing
+    further options through."""
+    import wrf_massive
+    from cartopy.mpl.geoaxes import GeoAxes
+
+    monkeypatch.setattr(GeoAxes, "add_feature", lambda *args, **kwargs: None)  # no Natural Earth downloads
+    monkeypatch.chdir(tmp_path)
+    namelist = pathlib.Path(wrf_massive.__file__).parent / "templates" / "workspace" / "namelist.tmpl.wps"
+
+    result = CliRunner().invoke(main, ["plot", "domain-nml", str(namelist), "--hide_lines"])
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / "domains.png").stat().st_size > 0
+
+    result = CliRunner().invoke(main, ["plot", "domain-nml", str(namelist), "-s", "other.png"])
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / "other.png").exists()
+
+    result = CliRunner().invoke(main, ["plot", "domain-nml", "--help"])
+    assert result.exit_code == 0
+    assert "domain-nml NAMELIST" in result.output and "--info" in result.output  # ours + plot_domains.py options
+
+    result = CliRunner().invoke(main, ["plot", "domain-nml", "-i", "15"])
+    assert result.exit_code != 0
+    assert "must be the first argument" in result.output
+
+
+def _sim(begin, end, sim_dir):
+    return Simulation(begin=begin, end=end, warmup_h=12, sim_dir=sim_dir, settings={})
+
+
+SIMS_MODULE = """
+from wrf_massive.base import Simulation
+
+sim_a = Simulation(begin="2020-01-01", end="2020-01-03", sim_dir="sim_a", settings={})
+sims_b = [
+    Simulation(begin="2020-01-10", end="2020-01-12", sim_dir="sim_b1", settings={}),
+    Simulation(begin="2020-01-20", end="2020-01-25T12:00", sim_dir="sim_b2", settings={}),
+]
+not_a_sim = 42
+"""
+
+
+def _record_timeline_titles(monkeypatch):
+    """Wrap plot_sim_timeline so the titles the CLI draws can be checked."""
+    import wrf_massive.plotting
+
+    titles = []
+
+    def wrapper(*args, **kwargs):
+        ax = plot_sim_timeline(*args, **kwargs)
+        titles.append(ax.get_title())
+        return ax
+
+    monkeypatch.setattr(wrf_massive.plotting, "plot_sim_timeline", wrapper)
+    return titles
+
+
+def test_plot_sim_timeline():
+    """Bounds are the earliest begin/latest end (warm-up excluded) unless given; one span per sim plus background.
+    No simulations or a start after the end are rejected."""
+    import pytest
+
+    sims = [_sim("2020-01-05", "2020-01-10", "a"), _sim("2020-01-01", "2020-01-03", "b")]
+    ax = plot_sim_timeline(sims)
+    assert len(ax.patches) == 3
+    assert ax.get_title() == ""
+    assert plot_sim_timeline(sims, title="my sims").get_title() == "my sims"
+    assert ax.get_xlim() == tuple(mdates.date2num([datetime.datetime(2020, 1, 1), datetime.datetime(2020, 1, 10)]))
+
+    start, end = datetime.datetime(2019, 12, 1), datetime.datetime(2020, 2, 1)
+    ax = plot_sim_timeline(sims, start=start, end=end)
+    assert ax.get_xlim() == tuple(mdates.date2num([start, end]))
+
+    with pytest.raises(ValueError, match="No simulations"):
+        plot_sim_timeline([])
+    with pytest.raises(ValueError, match="before its end"):
+        plot_sim_timeline([_sim("2020-01-01", "2020-01-03", "a")], start=datetime.datetime(2020, 2, 1))
+
+
+def test_cli_sim_timeline(tmp_path, monkeypatch):
+    """From sim dirs (sorted names in the title and file name) or, with -m, from variables of a module holding a
+    Simulation or a list of them, combined into one plot without initialising anything on disk."""
+    titles = _record_timeline_titles(monkeypatch)
+    dirs = tmp_path / "dirs"
+    dirs.mkdir()
+    monkeypatch.chdir(dirs)
+    for s in [_sim("2020-01-01", "2020-01-03", "sim_a"), _sim("2020-01-05", "2020-01-07", "sim_b")]:
+        s.to_disk(dirs)
+
+    result = CliRunner().invoke(main, ["plot", "sim-timeline", "sim_b/", "sim_a"])
+    assert result.exit_code == 0, result.output
+    assert "Loaded 2 simulation(s)" in result.output
+    assert (dirs / "timeline_sim_a...sim_b.png").stat().st_size > 0
+    assert titles[-1] == "sim_a...sim_b (n=2 sims, 4 days)"  # sorted dir names
+
+    result = CliRunner().invoke(main, ["plot", "sim-timeline", "sim_a"])
+    assert result.exit_code == 0, result.output
+    assert titles[-1] == "sim_a (n=1 sims, 2 days)"
+    assert (dirs / "timeline_sim_a.png").exists()
+
+    (dirs / "not_a_sim").mkdir()
+    result = CliRunner().invoke(main, ["plot", "sim-timeline", "sim_a", "not_a_sim"])
+    assert result.exit_code != 0
+    assert "no simulation.yaml" in result.output
+
+    result = CliRunner().invoke(main, ["plot", "sim-timeline"])
+    assert result.exit_code != 0
+    assert "simulation directory" in result.output
+
+    module = tmp_path / "module"
+    module.mkdir()
+    monkeypatch.chdir(module)
+    (module / "sims_timeline_test.py").write_text(SIMS_MODULE)
+    args = ["plot", "sim-timeline", "-m", "sims_timeline_test.py"]
+
+    result = CliRunner().invoke(main, [*args, "sim_a", "sims_b", "--start", "2019-12-25"])
+    assert result.exit_code == 0, result.output
+    assert "Found 1 simulation(s) in variable 'sim_a'" in result.output
+    assert "Found 2 simulation(s) in variable 'sims_b'" in result.output
+    assert (module / "timeline_sims_timeline_test_sim_a_sims_b.png").stat().st_size > 0
+    assert not (module / "sim_a").exists()  # nothing is initialized on disk
+    assert titles[-1] == "sims_timeline_test.py: sim_a, sims_b (n=3 sims, 9.5 days)"
+
+    result = CliRunner().invoke(main, [*args, "missing"])
+    assert result.exit_code != 0
+    assert "Variable 'missing' not found" in result.output
+
+    result = CliRunner().invoke(main, [*args, "not_a_sim"])
+    assert result.exit_code != 0
+    assert "must hold a Simulation" in result.output
+
+    result = CliRunner().invoke(main, [*args, "sim_a", "--start", "2021-01-01"])
+    assert result.exit_code != 0
+    assert "before its end" in result.output
